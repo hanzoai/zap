@@ -29,12 +29,12 @@
 //! << 8` so a ZAP transport routes them to this service's handler
 //! (`msg_type = flags >> 8`).
 
-use crate::codec::{Builder, Message};
-use crate::wire::WireError;
+use crate::codec::Message;
+use crate::wire::{WireError, HEADER_SIZE, MAGIC, VERSION2};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// This service's ZAP message-type slot, carried in the high byte of
 /// the header flags word.
@@ -58,11 +58,17 @@ const REQ_TARGET: usize = 8;
 const REQ_CAP: usize = 12;
 const REQ_PAYLOAD: usize = 20;
 const REQ_FIXED: usize = 28;
+pub(crate) const REQ_PREFIX_LEN: usize = HEADER_SIZE + REQ_FIXED;
 
 const RESP_STATUS: usize = 0;
 const RESP_PROMISE_ID: usize = 4;
 const RESP_BODY: usize = 12;
 const RESP_FIXED: usize = 20;
+const RESP_PREFIX_LEN: usize = HEADER_SIZE + RESP_FIXED;
+
+const ROUTER_FLAGS_LE: [u8; 2] = (MSG_TYPE_ROUTER_BASE << 8).to_le_bytes();
+const VERSION2_LE: [u8; 2] = VERSION2.to_le_bytes();
+const ROOT_OFF_LE: [u8; 4] = (HEADER_SIZE as u32).to_le_bytes();
 
 /// One outbound request's fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,6 +80,16 @@ pub struct Call {
     pub payload: Vec<u8>,
 }
 
+/// Zero-copy borrowed view of a decoded request envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallRef<'a> {
+    pub method: u32,
+    pub promise_id: u32,
+    pub target: u32,
+    pub cap: &'a [u8],
+    pub payload: &'a [u8],
+}
+
 /// A decoded response envelope.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Response {
@@ -82,62 +98,170 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+/// Zero-copy borrowed view of a decoded response envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResponseRef<'a> {
+    pub status: u32,
+    pub promise_id: u32,
+    pub body: &'a [u8],
+}
+
 impl Response {
     /// True when the answer is usable (`status == 200`).
+    #[inline]
     pub fn is_ok(&self) -> bool {
         self.status == STATUS_OK
     }
 }
 
-/// Encode a [`Call`] into a router-tagged ZAP message.
-pub fn build_request(c: &Call) -> Vec<u8> {
-    let mut b = Builder::v2(c.cap.len() + c.payload.len() + REQ_FIXED + 64);
-    {
-        let mut ob = b.object(REQ_FIXED);
-        ob.set_u32(REQ_METHOD, c.method);
-        ob.set_u32(REQ_PROMISE_ID, c.promise_id);
-        ob.set_u32(REQ_TARGET, c.target);
-        ob.set_bytes(REQ_CAP, &c.cap);
-        ob.set_bytes(REQ_PAYLOAD, &c.payload);
-        ob.finish_as_root();
+impl ResponseRef<'_> {
+    /// True when the answer is usable (`status == 200`).
+    #[inline]
+    pub fn is_ok(&self) -> bool {
+        self.status == STATUS_OK
     }
-    b.finish_with_flags(MSG_TYPE_ROUTER_BASE << 8)
 }
 
-/// Decode a router-tagged request message.
-pub fn parse_request(msg: &[u8]) -> Result<Call, WireError> {
+/// Encode the 44-byte header + fixed section of a router-tagged request.
+#[inline]
+pub(crate) fn encode_request_prefix(
+    method: u32,
+    promise_id: u32,
+    target: u32,
+    cap_len: usize,
+    payload_len: usize,
+) -> [u8; REQ_PREFIX_LEN] {
+    let total = REQ_PREFIX_LEN + cap_len + payload_len;
+    let mut prefix = [0u8; REQ_PREFIX_LEN];
+    prefix[0..4].copy_from_slice(&MAGIC);
+    prefix[4..6].copy_from_slice(&VERSION2_LE);
+    prefix[6..8].copy_from_slice(&ROUTER_FLAGS_LE);
+    prefix[8..12].copy_from_slice(&ROOT_OFF_LE);
+    prefix[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+
+    prefix[HEADER_SIZE + REQ_METHOD..HEADER_SIZE + REQ_METHOD + 4]
+        .copy_from_slice(&method.to_le_bytes());
+    prefix[HEADER_SIZE + REQ_PROMISE_ID..HEADER_SIZE + REQ_PROMISE_ID + 4]
+        .copy_from_slice(&promise_id.to_le_bytes());
+    prefix[HEADER_SIZE + REQ_TARGET..HEADER_SIZE + REQ_TARGET + 4]
+        .copy_from_slice(&target.to_le_bytes());
+    if cap_len > 0 {
+        let cap_rel = (REQ_FIXED - REQ_CAP) as u32;
+        prefix[HEADER_SIZE + REQ_CAP..HEADER_SIZE + REQ_CAP + 4]
+            .copy_from_slice(&cap_rel.to_le_bytes());
+        prefix[HEADER_SIZE + REQ_CAP + 4..HEADER_SIZE + REQ_CAP + 8]
+            .copy_from_slice(&(cap_len as u32).to_le_bytes());
+    }
+    if payload_len > 0 {
+        let payload_rel = (REQ_FIXED - REQ_PAYLOAD + cap_len) as u32;
+        prefix[HEADER_SIZE + REQ_PAYLOAD..HEADER_SIZE + REQ_PAYLOAD + 4]
+            .copy_from_slice(&payload_rel.to_le_bytes());
+        prefix[HEADER_SIZE + REQ_PAYLOAD + 4..HEADER_SIZE + REQ_PAYLOAD + 8]
+            .copy_from_slice(&(payload_len as u32).to_le_bytes());
+    }
+    prefix
+}
+
+/// Encode request parts directly into a router-tagged ZAP message in
+/// one exact-sized allocation.
+#[inline]
+pub fn build_request_parts(
+    method: u32,
+    promise_id: u32,
+    target: u32,
+    cap: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let prefix = encode_request_prefix(method, promise_id, target, cap.len(), payload.len());
+    let mut out = Vec::with_capacity(REQ_PREFIX_LEN + cap.len() + payload.len());
+    out.extend_from_slice(&prefix);
+    out.extend_from_slice(cap);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Encode a [`Call`] into a router-tagged ZAP message.
+#[inline]
+pub fn build_request(c: &Call) -> Vec<u8> {
+    build_request_parts(c.method, c.promise_id, c.target, &c.cap, &c.payload)
+}
+
+/// Decode a router-tagged request message without allocating.
+#[inline]
+pub fn parse_request_ref(msg: &[u8]) -> Result<CallRef<'_>, WireError> {
     let m = Message::parse(msg)?;
     let r = m.root();
-    Ok(Call {
+    Ok(CallRef {
         method: r.u32(REQ_METHOD),
         promise_id: r.u32(REQ_PROMISE_ID),
         target: r.u32(REQ_TARGET),
-        cap: r.bytes(REQ_CAP).to_vec(),
-        payload: r.bytes(REQ_PAYLOAD).to_vec(),
+        cap: r.bytes(REQ_CAP),
+        payload: r.bytes(REQ_PAYLOAD),
+    })
+}
+
+/// Decode a router-tagged request message.
+#[inline]
+pub fn parse_request(msg: &[u8]) -> Result<Call, WireError> {
+    let c = parse_request_ref(msg)?;
+    Ok(Call {
+        method: c.method,
+        promise_id: c.promise_id,
+        target: c.target,
+        cap: c.cap.to_vec(),
+        payload: c.payload.to_vec(),
     })
 }
 
 /// Encode a status + body into a router-tagged response.
+#[inline]
 pub fn build_response(status: u32, promise_id: u32, body: &[u8]) -> Vec<u8> {
-    let mut b = Builder::v2(body.len() + RESP_FIXED + 64);
-    {
-        let mut ob = b.object(RESP_FIXED);
-        ob.set_u32(RESP_STATUS, status);
-        ob.set_u32(RESP_PROMISE_ID, promise_id);
-        ob.set_bytes(RESP_BODY, body);
-        ob.finish_as_root();
+    let total = RESP_PREFIX_LEN + body.len();
+    let mut prefix = [0u8; RESP_PREFIX_LEN];
+    prefix[0..4].copy_from_slice(&MAGIC);
+    prefix[4..6].copy_from_slice(&VERSION2_LE);
+    prefix[6..8].copy_from_slice(&ROUTER_FLAGS_LE);
+    prefix[8..12].copy_from_slice(&ROOT_OFF_LE);
+    prefix[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+
+    prefix[HEADER_SIZE + RESP_STATUS..HEADER_SIZE + RESP_STATUS + 4]
+        .copy_from_slice(&status.to_le_bytes());
+    prefix[HEADER_SIZE + RESP_PROMISE_ID..HEADER_SIZE + RESP_PROMISE_ID + 4]
+        .copy_from_slice(&promise_id.to_le_bytes());
+    if !body.is_empty() {
+        let body_rel = (RESP_FIXED - RESP_BODY) as u32;
+        prefix[HEADER_SIZE + RESP_BODY..HEADER_SIZE + RESP_BODY + 4]
+            .copy_from_slice(&body_rel.to_le_bytes());
+        prefix[HEADER_SIZE + RESP_BODY + 4..HEADER_SIZE + RESP_BODY + 8]
+            .copy_from_slice(&(body.len() as u32).to_le_bytes());
     }
-    b.finish_with_flags(MSG_TYPE_ROUTER_BASE << 8)
+
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&prefix);
+    out.extend_from_slice(body);
+    out
+}
+
+/// Decode a router-tagged response message without allocating.
+#[inline]
+pub fn parse_response_ref(msg: &[u8]) -> Result<ResponseRef<'_>, WireError> {
+    let m = Message::parse(msg)?;
+    let r = m.root();
+    Ok(ResponseRef {
+        status: r.u32(RESP_STATUS),
+        promise_id: r.u32(RESP_PROMISE_ID),
+        body: r.bytes(RESP_BODY),
+    })
 }
 
 /// Decode a router-tagged response message.
+#[inline]
 pub fn parse_response(msg: &[u8]) -> Result<Response, WireError> {
-    let m = Message::parse(msg)?;
-    let r = m.root();
+    let r = parse_response_ref(msg)?;
     Ok(Response {
-        status: r.u32(RESP_STATUS),
-        promise_id: r.u32(RESP_PROMISE_ID),
-        body: r.bytes(RESP_BODY).to_vec(),
+        status: r.status,
+        promise_id: r.promise_id,
+        body: r.body.to_vec(),
     })
 }
 
@@ -273,7 +397,7 @@ pub struct Pipeliner<D: Dispatch> {
 
 #[derive(Default)]
 struct Table {
-    resolved: HashMap<u32, Vec<u8>>,
+    resolved: HashMap<u32, Arc<[u8]>>,
     failed: HashSet<u32>,
     finished: HashSet<u32>,
     parked: HashMap<u32, Vec<Parked>>,
@@ -282,39 +406,46 @@ struct Table {
 /// A dependent call waiting on its target, plus the channel its own
 /// answer is delivered on.
 struct Parked {
-    call: Call,
+    method: u32,
+    promise_id: u32,
+    target: u32,
+    cap: Vec<u8>,
     answer: tokio::sync::oneshot::Sender<Vec<u8>>,
 }
 
 #[async_trait]
 impl<D: Dispatch> Dispatch for Pipeliner<D> {
     async fn dispatch(&self, envelope: &[u8]) -> Result<Vec<u8>, WireError> {
-        let call = parse_request(envelope)?;
+        let call = parse_request_ref(envelope)?;
         if call.target == NO_TARGET {
-            return self.run(call).await;
+            return self.run_envelope(call.promise_id, envelope).await;
         }
-        let waiting = {
+        let action = {
             let mut st = self.state.lock().unwrap();
             if let Some(body) = st.resolved.get(&call.target) {
-                let mut c = call;
-                c.payload = body.clone();
-                Some(Ok(c))
+                Ok(Arc::clone(body))
             } else if st.failed.contains(&call.target) || st.finished.contains(&call.target) {
                 // The target can never produce a result to pipeline on.
                 return Ok(build_response(STATUS_BAD_REQUEST, call.promise_id, &[]));
             } else {
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                st.parked
-                    .entry(call.target)
-                    .or_default()
-                    .push(Parked { call, answer: tx });
-                Some(Err(rx))
+                st.parked.entry(call.target).or_default().push(Parked {
+                    method: call.method,
+                    promise_id: call.promise_id,
+                    target: call.target,
+                    cap: call.cap.to_vec(),
+                    answer: tx,
+                });
+                Err(rx)
             }
         };
-        match waiting {
-            Some(Ok(c)) => self.run(c).await,
-            Some(Err(rx)) => rx.await.map_err(|_| WireError::Closed),
-            None => unreachable!(),
+        match action {
+            Ok(body) => {
+                let substituted =
+                    build_request_parts(call.method, call.promise_id, call.target, call.cap, &body);
+                self.run_envelope(call.promise_id, &substituted).await
+            }
+            Err(rx) => rx.await.map_err(|_| WireError::Closed),
         }
     }
 }
@@ -347,65 +478,77 @@ impl<D: Dispatch> Pipeliner<D> {
         for p in woken {
             let _ = p
                 .answer
-                .send(build_response(STATUS_BAD_REQUEST, p.call.promise_id, &[]));
+                .send(build_response(STATUS_BAD_REQUEST, p.promise_id, &[]));
         }
     }
 
-    /// Dispatch one resolved call, record its answer under its own
-    /// PromiseID, and release everything parked on that id.
-    fn run<'a>(
+    /// Dispatch one already-encoded request envelope, record its answer
+    /// under `id`, and release everything parked on that id.
+    async fn run_envelope(&self, id: u32, envelope: &[u8]) -> Result<Vec<u8>, WireError> {
+        let bytes = match self.inner.dispatch(envelope).await {
+            Ok(b) => b,
+            Err(e) => {
+                self.poison(id);
+                return Err(e);
+            }
+        };
+        let (status, body) = match parse_response_ref(&bytes) {
+            Ok(r) => (
+                r.status,
+                if r.status == STATUS_OK {
+                    Some(Arc::<[u8]>::from(r.body))
+                } else {
+                    None
+                },
+            ),
+            Err(e) => {
+                self.poison(id);
+                return Err(e);
+            }
+        };
+        self.record(id, status, body).await;
+        Ok(bytes)
+    }
+
+    /// Recursive entry point used only when releasing parked dependents.
+    fn run_owned<'a>(
         &'a self,
-        call: Call,
+        id: u32,
+        envelope: Vec<u8>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, WireError>> + Send + 'a>>
     {
-        Box::pin(async move {
-            let id = call.promise_id;
-            // Re-encode: the payload may have been substituted, and the
-            // dispatcher must see what it is actually being asked.
-            let bytes = match self.inner.dispatch(&build_request(&call)).await {
-                Ok(b) => b,
-                Err(e) => {
-                    self.poison(id);
-                    return Err(e);
-                }
-            };
-            let resp = match parse_response(&bytes) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.poison(id);
-                    return Err(e);
-                }
-            };
-            self.record(id, resp).await;
-            Ok(bytes)
-        })
+        Box::pin(async move { self.run_envelope(id, &envelope).await })
     }
 
     /// Store the answer under `id` and release every dependent parked
     /// on it. An OK answer caches its body (what dependents pipeline
     /// on); a non-OK answer marks `id` failed so its dependents are
     /// refused, not hung.
-    async fn record(&self, id: u32, resp: Response) {
+    async fn record(&self, id: u32, status: u32, body: Option<Arc<[u8]>>) {
         let woken = {
             let mut st = self.state.lock().unwrap();
-            if resp.status == STATUS_OK {
-                st.resolved.insert(id, resp.body.clone());
+            if status == STATUS_OK {
+                if let Some(ref b) = body {
+                    st.resolved.insert(id, Arc::clone(b));
+                }
             } else {
                 st.failed.insert(id);
             }
-            st.parked.remove(&id).unwrap_or_default()
+            st.parked.remove(&id)
+        };
+        let Some(woken) = woken else {
+            return;
         };
         for p in woken {
-            if resp.status == STATUS_OK {
-                let mut c = p.call;
-                c.payload = resp.body.clone();
-                if let Ok(bytes) = self.run(c).await {
+            if let Some(ref b) = body {
+                let env = build_request_parts(p.method, p.promise_id, p.target, &p.cap, b);
+                if let Ok(bytes) = self.run_owned(p.promise_id, env).await {
                     let _ = p.answer.send(bytes);
                 }
             } else {
                 let _ = p
                     .answer
-                    .send(build_response(STATUS_BAD_REQUEST, p.call.promise_id, &[]));
+                    .send(build_response(STATUS_BAD_REQUEST, p.promise_id, &[]));
             }
         }
     }
@@ -421,7 +564,7 @@ impl<D: Dispatch> Pipeliner<D> {
         for p in woken {
             let _ = p
                 .answer
-                .send(build_response(STATUS_BAD_REQUEST, p.call.promise_id, &[]));
+                .send(build_response(STATUS_BAD_REQUEST, p.promise_id, &[]));
         }
     }
 }
@@ -439,7 +582,14 @@ mod tests {
             cap: b"cap".to_vec(),
             payload: b"body".to_vec(),
         };
-        assert_eq!(parse_request(&build_request(&c)).unwrap(), c);
+        let encoded = build_request(&c);
+        assert_eq!(parse_request(&encoded).unwrap(), c);
+        let r = parse_request_ref(&encoded).unwrap();
+        assert_eq!(r.method, c.method);
+        assert_eq!(r.promise_id, c.promise_id);
+        assert_eq!(r.target, c.target);
+        assert_eq!(r.cap, c.cap.as_slice());
+        assert_eq!(r.payload, c.payload.as_slice());
     }
 
     #[test]
@@ -450,6 +600,11 @@ mod tests {
         assert_eq!(r.promise_id, 5);
         assert_eq!(r.body, b"nope");
         assert!(!r.is_ok());
+        let rr = parse_response_ref(&bytes).unwrap();
+        assert_eq!(rr.status, STATUS_FORBIDDEN);
+        assert_eq!(rr.promise_id, 5);
+        assert_eq!(rr.body, b"nope");
+        assert!(!rr.is_ok());
     }
 
     #[test]

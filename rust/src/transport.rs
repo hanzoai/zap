@@ -40,13 +40,19 @@
 //! classical-only peer); Rust has no TLS sibling yet. See `README.md`
 //! § Session crypto.
 
-use crate::rpc::{self, Dispatch, Response, Session};
+use crate::rpc::{self, Dispatch, Response, Session, NO_TARGET, REQ_PREFIX_LEN};
 use crate::wire::WireError;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{self, IoSlice};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use std::task::{Context, Poll};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
+use tokio::net::{tcp, unix, TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
 /// A request carries a Call envelope and expects a correlated answer.
@@ -66,20 +72,155 @@ pub const MAX_IN_FLIGHT: usize = 256;
 /// The canonical ZAP port. Like 80 means HTTP, 9999 means ZAP.
 pub const DEFAULT_PORT: u16 = 9999;
 
-type Pipe = Box<dyn Duplex>;
+/// Maximum frame payload size coalesced into the reusable write buffer
+/// before falling back to zero-copy vectored `writev`.
+const COALESCE_LIMIT: usize = 8 * 1024;
+
+/// Internal read buffer size per connection for draining pipelined frames.
+const READ_BUF_CAP: usize = 64 * 1024;
+
+/// Fast non-cryptographic hasher for locally-allocated monotonic `u32`
+/// PromiseIDs in [`Conn::pending`].
+#[derive(Default)]
+struct U32Hasher(u64);
+
+impl Hasher for U32Hasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self
+                .0
+                .wrapping_mul(0x517cc1b727220a95)
+                .wrapping_add(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type PendingMap = HashMap<u32, oneshot::Sender<Response>, BuildHasherDefault<U32Hasher>>;
+
+/// Concrete lock-free stream enum: avoids `tokio::io::split`'s shared
+/// `BiLock` contention between concurrent reads and writes and avoids
+/// virtual dispatch on every syscall.
+enum TransportStream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+enum TransportRead {
+    Tcp(tcp::OwnedReadHalf),
+    Unix(unix::OwnedReadHalf),
+}
+
+enum TransportWrite {
+    Tcp(tcp::OwnedWriteHalf),
+    Unix(unix::OwnedWriteHalf),
+}
+
+impl TransportStream {
+    fn into_split(self) -> (TransportRead, TransportWrite) {
+        match self {
+            TransportStream::Tcp(s) => {
+                let _ = s.set_nodelay(true);
+                let (r, w) = s.into_split();
+                (TransportRead::Tcp(r), TransportWrite::Tcp(w))
+            }
+            TransportStream::Unix(s) => {
+                let (r, w) = s.into_split();
+                (TransportRead::Unix(r), TransportWrite::Unix(w))
+            }
+        }
+    }
+}
+
+impl AsyncRead for TransportRead {
+    #[inline]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            TransportRead::Tcp(r) => Pin::new(r).poll_read(cx, buf),
+            TransportRead::Unix(r) => Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for TransportWrite {
+    #[inline]
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            TransportWrite::Tcp(w) => Pin::new(w).poll_write(cx, buf),
+            TransportWrite::Unix(w) => Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            TransportWrite::Tcp(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+            TransportWrite::Unix(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            TransportWrite::Tcp(w) => w.is_write_vectored(),
+            TransportWrite::Unix(w) => w.is_write_vectored(),
+        }
+    }
+
+    #[inline]
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            TransportWrite::Tcp(w) => Pin::new(w).poll_flush(cx),
+            TransportWrite::Unix(w) => Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    #[inline]
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            TransportWrite::Tcp(w) => Pin::new(w).poll_shutdown(cx),
+            TransportWrite::Unix(w) => Pin::new(w).poll_shutdown(cx),
+        }
+    }
+}
+
+struct WriteState {
+    half: TransportWrite,
+    buf: Vec<u8>,
+}
 
 /// The byte pipe a [`Conn`] muxes frames over. Blanket-implemented for
-/// `TcpStream` and `UnixStream`; the trait exists so ONE connection
-/// implementation serves both, instead of a generic that has to be
-/// instantiated once per socket type.
+/// `TcpStream` and `UnixStream`.
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Duplex for T {}
 
 /// One ZAP-RPC connection. Symmetric: either end may call and serve.
 /// Safe for concurrent use — clone the `Arc` and call from anywhere.
 pub struct Conn {
-    w: tokio::sync::Mutex<WriteHalf<Pipe>>,
-    pending: Mutex<HashMap<u32, oneshot::Sender<Response>>>,
+    w: tokio::sync::Mutex<WriteState>,
+    pending: Mutex<PendingMap>,
     session: Session,
     closed: AtomicBool,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -104,12 +245,12 @@ impl Conn {
         addr: &str,
         dispatch: Option<D>,
     ) -> Result<Arc<Conn>, WireError> {
-        let pipe: Pipe = if is_path(addr) {
-            Box::new(UnixStream::connect(addr).await?)
+        let stream = if is_path(addr) {
+            TransportStream::Unix(UnixStream::connect(addr).await?)
         } else {
-            Box::new(TcpStream::connect(addr).await?)
+            TransportStream::Tcp(TcpStream::connect(addr).await?)
         };
-        let (conn, rd, rx) = Conn::split(pipe);
+        let (conn, rd, rx) = Conn::split(stream);
         tokio::spawn(read_loop(conn.clone(), rd, dispatch.map(Arc::new), rx));
         Ok(conn)
     }
@@ -122,17 +263,19 @@ impl Conn {
     /// must exist before the first inbound frame is read, or the push
     /// path would race the first request.
     fn split(
-        pipe: Pipe,
-    ) -> (
-        Arc<Conn>,
-        ReadHalf<Pipe>,
-        tokio::sync::watch::Receiver<bool>,
-    ) {
-        let (rd, w) = tokio::io::split(pipe);
+        stream: TransportStream,
+    ) -> (Arc<Conn>, TransportRead, tokio::sync::watch::Receiver<bool>) {
+        let (rd, w) = stream.into_split();
         let (shutdown, rx) = tokio::sync::watch::channel(false);
         let conn = Arc::new(Conn {
-            w: tokio::sync::Mutex::new(w),
-            pending: Mutex::new(HashMap::new()),
+            w: tokio::sync::Mutex::new(WriteState {
+                half: w,
+                buf: Vec::with_capacity(4096),
+            }),
+            pending: Mutex::new(HashMap::with_capacity_and_hasher(
+                32,
+                BuildHasherDefault::default(),
+            )),
             session: Session::new(),
             closed: AtomicBool::new(false),
             shutdown,
@@ -158,7 +301,7 @@ impl Conn {
     /// is the channel contract a generated typed client consumes, and
     /// it is byte-identical to Go's `Conn.Call`.
     pub async fn call(&self, envelope: &[u8]) -> Result<Response, WireError> {
-        let call = rpc::parse_request(envelope)?;
+        let call = rpc::parse_request_ref(envelope)?;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(call.promise_id, tx);
         if let Err(e) = self.write_frame(DIR_REQUEST, envelope).await {
@@ -180,9 +323,30 @@ impl Conn {
         cap: &[u8],
         payload: &[u8],
     ) -> Result<Response, WireError> {
+        if self.is_closed() {
+            return Err(WireError::Closed);
+        }
+        let env_len = REQ_PREFIX_LEN + cap.len() + payload.len();
+        let frame_len = 1 + env_len;
+        if frame_len > MAX_FRAME {
+            return Err(WireError::SizeExceeded {
+                got: frame_len,
+                max: MAX_FRAME,
+            });
+        }
+
         let p = self.session.next();
-        let env = rpc::build_request(&self.session.origin(p, method, cap, payload));
-        self.call(&env).await
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(p.id, tx);
+
+        if let Err(e) = self
+            .write_request_parts(method, p.id, NO_TARGET, cap, payload, frame_len)
+            .await
+        {
+            self.pending.lock().unwrap().remove(&p.id);
+            return Err(e);
+        }
+        rx.await.map_err(|_| WireError::Closed)
     }
 
     /// Whether the connection has been torn down — locally by
@@ -221,11 +385,112 @@ impl Conn {
         // One writer at a time, so concurrent calls and inbound
         // answers never interleave on the wire.
         let mut w = self.w.lock().await;
-        w.write_all(&hdr).await?;
-        w.write_all(envelope).await?;
-        w.flush().await?;
+        if envelope.len() <= COALESCE_LIMIT {
+            w.buf.clear();
+            w.buf.extend_from_slice(&hdr);
+            w.buf.extend_from_slice(envelope);
+            let WriteState { half, buf } = &mut *w;
+            half.write_all(buf).await?;
+        } else {
+            write_all_vectored2(&mut w.half, &hdr, envelope).await?;
+        }
         Ok(())
     }
+
+    async fn write_request_parts(
+        &self,
+        method: u32,
+        promise_id: u32,
+        target: u32,
+        cap: &[u8],
+        payload: &[u8],
+        frame_len: usize,
+    ) -> Result<(), WireError> {
+        if self.is_closed() {
+            return Err(WireError::Closed);
+        }
+        let mut hdr = [0u8; 5 + REQ_PREFIX_LEN];
+        hdr[0..4].copy_from_slice(&(frame_len as u32).to_le_bytes());
+        hdr[4] = DIR_REQUEST;
+        hdr[5..].copy_from_slice(&rpc::encode_request_prefix(
+            method,
+            promise_id,
+            target,
+            cap.len(),
+            payload.len(),
+        ));
+
+        let mut w = self.w.lock().await;
+        if cap.len() + payload.len() <= COALESCE_LIMIT {
+            w.buf.clear();
+            w.buf.extend_from_slice(&hdr);
+            w.buf.extend_from_slice(cap);
+            w.buf.extend_from_slice(payload);
+            let WriteState { half, buf } = &mut *w;
+            half.write_all(buf).await?;
+        } else {
+            write_all_vectored3(&mut w.half, &hdr, cap, payload).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn write_all_vectored2(w: &mut TransportWrite, a: &[u8], b: &[u8]) -> Result<(), io::Error> {
+    let parts = [a, b];
+    write_all_vectored(w, &parts).await
+}
+
+async fn write_all_vectored3(
+    w: &mut TransportWrite,
+    a: &[u8],
+    b: &[u8],
+    c: &[u8],
+) -> Result<(), io::Error> {
+    let parts = [a, b, c];
+    write_all_vectored(w, &parts).await
+}
+
+async fn write_all_vectored(w: &mut TransportWrite, parts: &[&[u8]]) -> Result<(), io::Error> {
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    while idx < parts.len() {
+        while idx < parts.len() && off >= parts[idx].len() {
+            idx += 1;
+            off = 0;
+        }
+        if idx >= parts.len() {
+            break;
+        }
+        let mut iov = [IoSlice::new(&[]); 3];
+        let mut count = 0usize;
+        for (k, part) in parts[idx..].iter().enumerate() {
+            let slice = if k == 0 { &part[off..] } else { part };
+            if !slice.is_empty() {
+                iov[count] = IoSlice::new(slice);
+                count += 1;
+            }
+        }
+        let n = w.write_vectored(&iov[..count]).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole ZAP frame",
+            ));
+        }
+        let mut rem = n;
+        while idx < parts.len() && rem > 0 {
+            let avail = parts[idx].len() - off;
+            if rem >= avail {
+                rem -= avail;
+                idx += 1;
+                off = 0;
+            } else {
+                off += rem;
+                rem = 0;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Drop for Conn {
@@ -245,52 +510,112 @@ impl Dispatch for NoDispatch {
     }
 }
 
+enum FrameAction {
+    Response,
+    Request(Vec<u8>),
+    Skip,
+}
+
 async fn read_loop<D: Dispatch>(
     conn: Arc<Conn>,
-    mut rd: ReadHalf<Pipe>,
+    rd: TransportRead,
     dispatch: Option<Arc<D>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    let mut rd = BufReader::with_capacity(READ_BUF_CAP, rd);
+    let mut scratch = Vec::with_capacity(4096);
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+
     loop {
-        let frame = tokio::select! {
-            f = read_frame(&mut rd) => f,
-            _ = shutdown.changed() => break,
-        };
-        let (dir, body) = match frame {
-            Ok(v) => v,
-            Err(_) => break, // EOF or read error tears the connection down
-        };
-        match dir {
-            DIR_RESPONSE => {
-                let Ok(resp) = rpc::parse_response(&body) else {
-                    continue; // skip a malformed answer, keep the connection
+        if conn.is_closed() {
+            break;
+        }
+
+        // Fast path: if a complete frame is already buffered in BufReader,
+        // consume it directly from the read buffer without entering
+        // `tokio::select!` or copying into scratch.
+        let buffered = rd.buffer();
+        let action = if buffered.len() >= 5 {
+            let n =
+                u32::from_le_bytes([buffered[0], buffered[1], buffered[2], buffered[3]]) as usize;
+            if n < 1 || n > MAX_FRAME {
+                break;
+            }
+            let total = 4 + n;
+            if buffered.len() >= total {
+                let dir = buffered[4];
+                let body = &buffered[5..total];
+                let act = match dir {
+                    DIR_RESPONSE => {
+                        if let Ok(resp) = rpc::parse_response(body) {
+                            let waiter = conn.pending.lock().unwrap().remove(&resp.promise_id);
+                            if let Some(tx) = waiter {
+                                let _ = tx.send(resp);
+                            }
+                        }
+                        FrameAction::Response
+                    }
+                    DIR_REQUEST => {
+                        if dispatch.is_some() {
+                            FrameAction::Request(body.to_vec())
+                        } else {
+                            FrameAction::Skip
+                        }
+                    }
+                    _ => FrameAction::Skip,
                 };
-                let waiter = conn.pending.lock().unwrap().remove(&resp.promise_id);
-                if let Some(tx) = waiter {
-                    let _ = tx.send(resp);
+                rd.consume(total);
+                Some(act)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let act = match action {
+            Some(a) => a,
+            None => {
+                let frame = tokio::select! {
+                    f = read_frame_into(&mut rd, &mut scratch, dispatch.is_some()) => f,
+                    _ = shutdown.changed() => break,
+                };
+                match frame {
+                    Ok((DIR_RESPONSE, _)) => {
+                        if let Ok(resp) = rpc::parse_response(&scratch) {
+                            let waiter = conn.pending.lock().unwrap().remove(&resp.promise_id);
+                            if let Some(tx) = waiter {
+                                let _ = tx.send(resp);
+                            }
+                        }
+                        if scratch.capacity() > READ_BUF_CAP {
+                            scratch.clear();
+                            scratch.shrink_to(4096);
+                        }
+                        FrameAction::Response
+                    }
+                    Ok((DIR_REQUEST, Some(req))) => FrameAction::Request(req),
+                    Ok(_) => FrameAction::Skip,
+                    Err(_) => break,
                 }
             }
-            DIR_REQUEST => {
-                let Some(d) = dispatch.clone() else {
-                    continue; // call-only endpoint: ignore inbound requests
-                };
-                // Take the in-flight slot BEFORE spawning: at the cap
-                // this awaits, so the peer feels backpressure instead of
-                // our task count growing without bound.
-                let Ok(permit) = sem.clone().acquire_owned().await else {
-                    break;
-                };
-                let conn = conn.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    serve(conn, d, body).await;
-                });
-            }
-            // Stream frames (3/4/5 in the Go transport) have no Rust
-            // realisation yet; ignoring them keeps a peer that opens one
-            // from killing the unary traffic on the same connection.
-            _ => continue,
+        };
+
+        if let FrameAction::Request(body) = act {
+            let Some(d) = dispatch.clone() else {
+                continue;
+            };
+            // Take the in-flight slot BEFORE spawning: at the cap
+            // this awaits, so the peer feels backpressure instead of
+            // our task count growing without bound.
+            let Ok(permit) = sem.clone().acquire_owned().await else {
+                break;
+            };
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                serve(conn, d, body).await;
+            });
         }
     }
     conn.close();
@@ -302,7 +627,7 @@ async fn read_loop<D: Dispatch>(
 async fn serve<D: Dispatch>(conn: Arc<Conn>, dispatch: Arc<D>, envelope: Vec<u8>) {
     let resp = match dispatch.dispatch(&envelope).await {
         Ok(bytes) => bytes,
-        Err(_) => match rpc::parse_request(&envelope) {
+        Err(_) => match rpc::parse_request_ref(&envelope) {
             Ok(call) => rpc::build_response(rpc::STATUS_INTERNAL, call.promise_id, &[]),
             Err(_) => return, // unparseable: nothing to answer to
         },
@@ -311,7 +636,15 @@ async fn serve<D: Dispatch>(conn: Arc<Conn>, dispatch: Arc<D>, envelope: Vec<u8>
 }
 
 /// Read one direction-tagged, length-prefixed frame.
-async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<(u8, Vec<u8>), WireError> {
+///
+/// Responses are read into the caller's reusable `scratch` buffer to
+/// avoid a per-frame allocation; inbound requests (when `want_requests`
+/// is true) allocate an owned `Vec<u8>` to move into the handler task.
+async fn read_frame_into<R: AsyncRead + Unpin>(
+    r: &mut BufReader<R>,
+    scratch: &mut Vec<u8>,
+    want_requests: bool,
+) -> Result<(u8, Option<Vec<u8>>), WireError> {
     let mut hdr = [0u8; 5];
     r.read_exact(&mut hdr).await?;
     let n = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
@@ -321,9 +654,17 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<(u8, Vec<u8>), Wi
             max: MAX_FRAME,
         });
     }
-    let mut body = vec![0u8; n - 1]; // n counts the direction byte
-    r.read_exact(&mut body).await?;
-    Ok((hdr[4], body))
+    let dir = hdr[4];
+    let body_len = n - 1; // n counts the direction byte
+    if dir == DIR_REQUEST && want_requests {
+        let mut body = vec![0u8; body_len];
+        r.read_exact(&mut body).await?;
+        Ok((dir, Some(body)))
+    } else {
+        scratch.resize(body_len, 0);
+        r.read_exact(scratch).await?;
+        Ok((dir, None))
+    }
 }
 
 /// Accepts ZAP-RPC connections and serves a [`Dispatch`] on each.
@@ -360,7 +701,7 @@ impl Server {
                 loop {
                     tokio::select! {
                         a = ln.accept() => match a {
-                            Ok((s, _)) => accept(Box::new(s), &handler),
+                            Ok((s, _)) => accept(TransportStream::Unix(s), &handler),
                             Err(_) => break,
                         },
                         _ = rx.changed() => break,
@@ -375,7 +716,7 @@ impl Server {
                 loop {
                     tokio::select! {
                         a = ln.accept() => match a {
-                            Ok((s, _)) => accept(Box::new(s), &handler),
+                            Ok((s, _)) => accept(TransportStream::Tcp(s), &handler),
                             Err(_) => break,
                         },
                         _ = rx.changed() => break,
@@ -414,12 +755,12 @@ impl Drop for Server {
 /// (so it can push), THEN start reading. The order matters — a
 /// dispatcher built after the read loop started could miss the first
 /// inbound frame.
-fn accept<D, F>(pipe: Pipe, handler: &Arc<F>)
+fn accept<D, F>(stream: TransportStream, handler: &Arc<F>)
 where
     D: Dispatch,
     F: Fn(Arc<Conn>) -> D + Send + Sync + 'static,
 {
-    let (conn, rd, rx) = Conn::split(pipe);
+    let (conn, rd, rx) = Conn::split(stream);
     let dispatch = Arc::new(handler(conn.clone()));
     tokio::spawn(read_loop(conn, rd, Some(dispatch), rx));
 }
@@ -574,5 +915,26 @@ mod tests {
             conn.invoke(1, &[], b"x").await,
             Err(WireError::Closed)
         ));
+    }
+
+    #[tokio::test]
+    async fn large_vectored_payload_roundtrip() {
+        fn echo_raw(env: &[u8]) -> Result<Vec<u8>, WireError> {
+            let c = rpc::parse_request_ref(env)?;
+            Ok(build_response(STATUS_OK, c.promise_id, c.payload))
+        }
+        let srv = Server::listen("127.0.0.1:0", |_| echo_raw).await.unwrap();
+        let conn = Conn::connect(srv.addr()).await.unwrap();
+
+        let cap = vec![0x42u8; 1024];
+        let payload = vec![0x7Au8; 32 * 1024];
+        let r = conn.invoke(3, &cap, &payload).await.unwrap();
+        assert_eq!(r.status, STATUS_OK);
+        assert_eq!(r.body, payload);
+
+        let env = rpc::build_request_parts(3, conn.session().next().id, 0, &cap, &payload);
+        let r2 = conn.call(&env).await.unwrap();
+        assert_eq!(r2.status, STATUS_OK);
+        assert_eq!(r2.body, payload);
     }
 }

@@ -51,6 +51,7 @@ fn emit_struct(out: &mut String, st: &Struct) {
     writeln!(out, "    #[derive(Debug, Clone, Copy)]").ok();
     writeln!(out, "    pub struct Reader<'a> {{ pub buf: &'a [u8] }}").ok();
     writeln!(out, "    impl<'a> Reader<'a> {{").ok();
+    writeln!(out, "        #[inline]").ok();
     writeln!(
         out,
         "        pub fn from_slice(buf: &'a [u8]) -> Result<Self, WireError> {{"
@@ -88,18 +89,11 @@ fn emit_struct(out: &mut String, st: &Struct) {
     writeln!(out, "    impl Writer {{").ok();
     writeln!(
         out,
-        "        /// Serialise to the canonical ZAP body bytes."
+        "        /// Exact encoded length in bytes (8-byte aligned)."
     )
     .ok();
-    writeln!(
-        out,
-        "        /// (Wrap with `zapwire::wire::write_frame` to add the 16-byte header.)"
-    )
-    .ok();
-    writeln!(out, "        pub fn to_bytes(&self) -> Vec<u8> {{").ok();
-    // Single-pass: pre-size one buffer to slot + payload + 8-byte tail
-    // pad. Each Text/Data field appends its bytes to the same buffer
-    // and the slot-region offset is computed against that single Vec.
+    writeln!(out, "        #[inline]").ok();
+    writeln!(out, "        pub fn encoded_len(&self) -> usize {{").ok();
     writeln!(out, "            let payload_len: usize = 0").ok();
     for f in &st.fields {
         match f.ty {
@@ -113,17 +107,51 @@ fn emit_struct(out: &mut String, st: &Struct) {
         };
     }
     writeln!(out, "                ;").ok();
+    writeln!(out, "            (SLOT_SIZE + payload_len + 7) & !7").ok();
+    writeln!(out, "        }}").ok();
     writeln!(
         out,
-        "            let total = (SLOT_SIZE + payload_len + 7) & !7;"
+        "        /// Serialise into a caller-owned buffer (clears and reuses capacity)."
     )
     .ok();
-    writeln!(out, "            let mut buf = vec![0u8; total];").ok();
-    writeln!(out, "            let mut tail_off = SLOT_SIZE;").ok();
+    writeln!(out, "        #[inline]").ok();
+    writeln!(
+        out,
+        "        pub fn encode_into(&self, buf: &mut Vec<u8>) {{"
+    )
+    .ok();
+    writeln!(out, "            let total = self.encoded_len();").ok();
+    writeln!(out, "            buf.clear();").ok();
+    writeln!(out, "            buf.reserve(total);").ok();
+    writeln!(out, "            self.encode_body(buf, total);").ok();
+    writeln!(out, "        }}").ok();
+    writeln!(out, "        #[inline(always)]").ok();
+    writeln!(
+        out,
+        "        fn encode_body(&self, buf: &mut Vec<u8>, total: usize) {{"
+    )
+    .ok();
+    writeln!(out, "            buf.resize(SLOT_SIZE, 0);").ok();
     for f in &st.fields {
         emit_writer_set(out, f);
     }
-    writeln!(out, "            let _ = tail_off;").ok();
+    writeln!(out, "            buf.resize(total, 0);").ok();
+    writeln!(out, "        }}").ok();
+    writeln!(
+        out,
+        "        /// Serialise to the canonical ZAP body bytes."
+    )
+    .ok();
+    writeln!(
+        out,
+        "        /// (Wrap with `zapwire::wire::write_frame` to add the 16-byte header.)"
+    )
+    .ok();
+    writeln!(out, "        #[inline]").ok();
+    writeln!(out, "        pub fn to_bytes(&self) -> Vec<u8> {{").ok();
+    writeln!(out, "            let total = self.encoded_len();").ok();
+    writeln!(out, "            let mut buf = Vec::with_capacity(total);").ok();
+    writeln!(out, "            self.encode_body(&mut buf, total);").ok();
     writeln!(out, "            buf").ok();
     writeln!(out, "        }}").ok();
     writeln!(out, "    }}").ok();
@@ -138,7 +166,7 @@ fn emit_reader_method(out: &mut String, f: &crate::parser::Field) {
         FieldType::Bool => {
             writeln!(
                 out,
-                "        pub fn {}(&self) -> bool {{ self.buf[{}] != 0 }}",
+                "        #[inline]\n        pub fn {}(&self) -> bool {{ self.buf[{}] != 0 }}",
                 snake, off
             )
             .ok();
@@ -146,7 +174,7 @@ fn emit_reader_method(out: &mut String, f: &crate::parser::Field) {
         FieldType::UInt8 => {
             writeln!(
                 out,
-                "        pub fn {}(&self) -> u8 {{ self.buf[{}] }}",
+                "        #[inline]\n        pub fn {}(&self) -> u8 {{ self.buf[{}] }}",
                 snake, off
             )
             .ok();
@@ -154,36 +182,37 @@ fn emit_reader_method(out: &mut String, f: &crate::parser::Field) {
         FieldType::Int8 => {
             writeln!(
                 out,
-                "        pub fn {}(&self) -> i8 {{ self.buf[{}] as i8 }}",
+                "        #[inline]\n        pub fn {}(&self) -> i8 {{ self.buf[{}] as i8 }}",
                 snake, off
             )
             .ok();
         }
         FieldType::UInt16 => {
-            writeln!(out, "        pub fn {}(&self) -> u16 {{ u16::from_le_bytes([self.buf[{}], self.buf[{}]]) }}", snake, off, off + 1).ok();
+            writeln!(out, "        #[inline]\n        pub fn {}(&self) -> u16 {{ u16::from_le_bytes([self.buf[{}], self.buf[{}]]) }}", snake, off, off + 1).ok();
         }
         FieldType::Int16 => {
-            writeln!(out, "        pub fn {}(&self) -> i16 {{ i16::from_le_bytes([self.buf[{}], self.buf[{}]]) }}", snake, off, off + 1).ok();
+            writeln!(out, "        #[inline]\n        pub fn {}(&self) -> i16 {{ i16::from_le_bytes([self.buf[{}], self.buf[{}]]) }}", snake, off, off + 1).ok();
         }
         FieldType::UInt32 => {
-            writeln!(out, "        pub fn {}(&self) -> u32 {{ u32::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 4).ok();
+            writeln!(out, "        #[inline]\n        pub fn {}(&self) -> u32 {{ u32::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 4).ok();
         }
         FieldType::Int32 => {
-            writeln!(out, "        pub fn {}(&self) -> i32 {{ i32::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 4).ok();
+            writeln!(out, "        #[inline]\n        pub fn {}(&self) -> i32 {{ i32::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 4).ok();
         }
         FieldType::Float32 => {
-            writeln!(out, "        pub fn {}(&self) -> f32 {{ f32::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 4).ok();
+            writeln!(out, "        #[inline]\n        pub fn {}(&self) -> f32 {{ f32::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 4).ok();
         }
         FieldType::UInt64 => {
-            writeln!(out, "        pub fn {}(&self) -> u64 {{ u64::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 8).ok();
+            writeln!(out, "        #[inline]\n        pub fn {}(&self) -> u64 {{ u64::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 8).ok();
         }
         FieldType::Int64 => {
-            writeln!(out, "        pub fn {}(&self) -> i64 {{ i64::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 8).ok();
+            writeln!(out, "        #[inline]\n        pub fn {}(&self) -> i64 {{ i64::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 8).ok();
         }
         FieldType::Float64 => {
-            writeln!(out, "        pub fn {}(&self) -> f64 {{ f64::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 8).ok();
+            writeln!(out, "        #[inline]\n        pub fn {}(&self) -> f64 {{ f64::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) }}", snake, off, off + 8).ok();
         }
         FieldType::Text => {
+            writeln!(out, "        #[inline]").ok();
             writeln!(out, "        pub fn {}(&self) -> &'a str {{", snake).ok();
             writeln!(out, "            let bytes = self.{}_bytes();", snake).ok();
             writeln!(
@@ -192,12 +221,13 @@ fn emit_reader_method(out: &mut String, f: &crate::parser::Field) {
             )
             .ok();
             writeln!(out, "        }}").ok();
+            writeln!(out, "        #[inline]").ok();
             writeln!(out, "        pub fn {}_bytes(&self) -> &'a [u8] {{", snake).ok();
             writeln!(out, "            let rel = i32::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) as isize;", off, off + 4).ok();
             writeln!(out, "            let len = u32::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) as usize;", off + 4, off + 8).ok();
             writeln!(
                 out,
-                "            if rel == 0 || len == 0 {{ return b\"\"; }}"
+                "            if rel <= 0 || len == 0 {{ return b\"\"; }}"
             )
             .ok();
             writeln!(
@@ -208,19 +238,19 @@ fn emit_reader_method(out: &mut String, f: &crate::parser::Field) {
             .ok();
             writeln!(
                 out,
-                "            if start + len > self.buf.len() {{ return b\"\"; }}"
+                "            match start.checked_add(len).and_then(|end| self.buf.get(start..end)) {{ Some(s) => s, None => b\"\" }}"
             )
             .ok();
-            writeln!(out, "            &self.buf[start..start + len]").ok();
             writeln!(out, "        }}").ok();
         }
         FieldType::Data => {
+            writeln!(out, "        #[inline]").ok();
             writeln!(out, "        pub fn {}(&self) -> &'a [u8] {{", snake).ok();
             writeln!(out, "            let rel = i32::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) as isize;", off, off + 4).ok();
             writeln!(out, "            let len = u32::from_le_bytes(self.buf[{}..{}].try_into().unwrap()) as usize;", off + 4, off + 8).ok();
             writeln!(
                 out,
-                "            if rel == 0 || len == 0 {{ return b\"\"; }}"
+                "            if rel <= 0 || len == 0 {{ return b\"\"; }}"
             )
             .ok();
             writeln!(
@@ -231,10 +261,9 @@ fn emit_reader_method(out: &mut String, f: &crate::parser::Field) {
             .ok();
             writeln!(
                 out,
-                "            if start + len > self.buf.len() {{ return b\"\"; }}"
+                "            match start.checked_add(len).and_then(|end| self.buf.get(start..end)) {{ Some(s) => s, None => b\"\" }}"
             )
             .ok();
-            writeln!(out, "            &self.buf[start..start + len]").ok();
             writeln!(out, "        }}").ok();
         }
     }
@@ -331,7 +360,7 @@ fn write_var_field(out: &mut String, snake: &str, off: usize, as_bytes: bool) ->
     writeln!(out, "                if !bytes.is_empty() {{")?;
     writeln!(
         out,
-        "                    let rel = (tail_off - {}) as i32;",
+        "                    let rel = (buf.len() - {}) as i32;",
         off
     )?;
     writeln!(
@@ -346,11 +375,7 @@ fn write_var_field(out: &mut String, snake: &str, off: usize, as_bytes: bool) ->
         off + 4,
         off + 8
     )?;
-    writeln!(
-        out,
-        "                    buf[tail_off..tail_off + bytes.len()].copy_from_slice(bytes);"
-    )?;
-    writeln!(out, "                    tail_off += bytes.len();")?;
+    writeln!(out, "                    buf.extend_from_slice(bytes);")?;
     writeln!(out, "                }}")?;
     writeln!(out, "            }}")?;
     Ok(())

@@ -52,6 +52,7 @@ impl Flags {
     pub const ENCRYPTED: Flags = Flags(1 << 1);
     pub const SIGNED: Flags = Flags(1 << 2);
 
+    #[inline]
     pub fn contains(self, other: Flags) -> bool {
         (self.0 & other.0) == other.0
     }
@@ -87,6 +88,7 @@ pub struct Header {
 
 impl Header {
     /// Encode this header into a 16-byte buffer.
+    #[inline]
     pub fn encode(&self) -> [u8; HEADER_SIZE] {
         let mut out = [0u8; HEADER_SIZE];
         out[0..4].copy_from_slice(&MAGIC);
@@ -98,23 +100,26 @@ impl Header {
     }
 
     /// Decode a 16-byte buffer into a header. Validates magic + version.
+    #[inline]
     pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
-        if buf.len() < HEADER_SIZE {
+        let Some(hdr): Option<&[u8; HEADER_SIZE]> =
+            buf.get(..HEADER_SIZE).and_then(|s| s.try_into().ok())
+        else {
             return Err(WireError::ShortHeader {
                 want: HEADER_SIZE,
                 got: buf.len(),
             });
-        }
-        if buf[0..4] != MAGIC {
+        };
+        if hdr[0..4] != MAGIC {
             return Err(WireError::InvalidMagic);
         }
-        let version = u16::from_le_bytes([buf[4], buf[5]]);
+        let version = u16::from_le_bytes([hdr[4], hdr[5]]);
         if version != VERSION && version != VERSION2 {
             return Err(WireError::InvalidVersion(version));
         }
-        let flags = Flags(u16::from_le_bytes([buf[6], buf[7]]));
-        let root_offset = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-        let size = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        let flags = Flags(u16::from_le_bytes([hdr[6], hdr[7]]));
+        let root_offset = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let size = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
         if (size as usize) > MAX_SIZE {
             return Err(WireError::SizeExceeded {
                 got: size as usize,
@@ -143,7 +148,12 @@ pub fn read_frame<R: Read>(r: &mut R) -> Result<(Header, Vec<u8>), WireError> {
     r.read_exact(&mut hdr_buf)?;
     let hdr = Header::decode(&hdr_buf)?;
 
-    let body_len = hdr.size as usize - HEADER_SIZE;
+    let body_len = (hdr.size as usize)
+        .checked_sub(HEADER_SIZE)
+        .ok_or(WireError::ShortBody {
+            want: HEADER_SIZE,
+            got: hdr.size as usize,
+        })?;
     let mut body = vec![0u8; body_len];
     r.read_exact(&mut body).map_err(|_| WireError::ShortBody {
         want: body_len,
@@ -172,8 +182,40 @@ pub fn write_frame<W: Write>(
         root_offset,
         size: total as u32,
     };
-    w.write_all(&hdr.encode())?;
-    w.write_all(body)?;
+    let hdr_bytes = hdr.encode();
+    if body.is_empty() {
+        w.write_all(&hdr_bytes)?;
+        return Ok(());
+    }
+    let mut slices = [io::IoSlice::new(&hdr_bytes), io::IoSlice::new(body)];
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    while idx < slices.len() {
+        let n = w.write_vectored(&slices[idx..])?;
+        if n == 0 {
+            return Err(WireError::Io(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole ZAP frame",
+            )));
+        }
+        let mut rem = n;
+        while idx < slices.len() && rem > 0 {
+            let cur_len = slices[idx].len();
+            if rem >= cur_len {
+                rem -= cur_len;
+                idx += 1;
+                off = 0;
+            } else {
+                off += rem;
+                slices[idx] = if idx == 0 {
+                    io::IoSlice::new(&hdr_bytes[off..])
+                } else {
+                    io::IoSlice::new(&body[off..])
+                };
+                rem = 0;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -271,6 +313,22 @@ mod tests {
         let r = keys_subscribe::Reader::from_slice(&body_back).unwrap();
         assert_eq!(r.application(), "hanzo");
         assert_eq!(r.cursor(), 42);
+    }
+
+    #[test]
+    fn read_frame_rejects_size_smaller_than_header() {
+        let hdr = Header {
+            version: VERSION,
+            flags: Flags::NONE,
+            root_offset: 0,
+            size: 8,
+        };
+        let bytes = hdr.encode();
+        let mut cur = std::io::Cursor::new(&bytes);
+        assert!(matches!(
+            read_frame(&mut cur),
+            Err(WireError::ShortBody { want: 16, got: 8 })
+        ));
     }
 
     /// Variable-length payload (Text + Data) — exercises the relative

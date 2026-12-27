@@ -42,6 +42,10 @@ criterion = { version = "0.5", features = ["html_reports"] }
 name = "wire"
 harness = false
 
+[[bench]]
+name = "alloc_perf"
+harness = false
+
 [lib]
 name = "zapwire"
 path = "src/lib.rs"

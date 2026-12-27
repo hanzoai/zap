@@ -32,21 +32,24 @@ impl<'a> Message<'a> {
     ///
     /// The declared size must be at least the header — a `size = 0`
     /// buffer would otherwise pass and then index an empty slice.
+    #[inline]
     pub fn parse(data: &'a [u8]) -> Result<Self, WireError> {
-        if data.len() < HEADER_SIZE {
+        let Some(hdr): Option<&[u8; HEADER_SIZE]> =
+            data.get(..HEADER_SIZE).and_then(|s| s.try_into().ok())
+        else {
             return Err(WireError::ShortHeader {
                 want: HEADER_SIZE,
                 got: data.len(),
             });
-        }
-        if data[0..4] != MAGIC {
+        };
+        if hdr[0..4] != MAGIC {
             return Err(WireError::InvalidMagic);
         }
-        let version = u16::from_le_bytes([data[4], data[5]]);
+        let version = u16::from_le_bytes([hdr[4], hdr[5]]);
         if version != VERSION && version != VERSION2 {
             return Err(WireError::InvalidVersion(version));
         }
-        let size = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
+        let size = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
         if size < HEADER_SIZE || size > data.len() {
             return Err(WireError::ShortBody {
                 want: size,
@@ -59,27 +62,32 @@ impl<'a> Message<'a> {
     }
 
     /// The wire version byte (1 or 2).
+    #[inline]
     pub fn version(&self) -> u16 {
         u16::from_le_bytes([self.data[4], self.data[5]])
     }
 
     /// The header flags word. The high byte carries the transport
     /// msgType (see [`crate::rpc::MSG_TYPE_ROUTER_BASE`]).
+    #[inline]
     pub fn flags(&self) -> u16 {
         u16::from_le_bytes([self.data[6], self.data[7]])
     }
 
     /// Total message size, header included.
+    #[inline]
     pub fn size(&self) -> usize {
         self.data.len()
     }
 
     /// The whole validated buffer.
+    #[inline]
     pub fn bytes(&self) -> &'a [u8] {
         self.data
     }
 
     /// The root object.
+    #[inline]
     pub fn root(&self) -> Object<'a> {
         let offset = u32::from_le_bytes([self.data[8], self.data[9], self.data[10], self.data[11]]);
         Object {
@@ -98,72 +106,92 @@ pub struct Object<'a> {
 
 impl<'a> Object<'a> {
     /// Absolute position of this object inside the message buffer.
+    #[inline]
     pub fn offset(&self) -> usize {
         self.offset
     }
 
     /// True for the null object (offset 0 / unset pointer).
+    #[inline]
     pub fn is_null(&self) -> bool {
         self.offset == 0 || self.data.is_empty()
     }
 
+    #[inline]
     pub fn bool(&self, field: usize) -> bool {
         self.u8(field) != 0
     }
 
+    #[inline]
     pub fn u8(&self, field: usize) -> u8 {
-        let pos = self.offset + field;
-        if pos >= self.data.len() {
-            return 0;
-        }
-        self.data[pos]
+        self.offset
+            .checked_add(field)
+            .and_then(|pos| self.data.get(pos))
+            .copied()
+            .unwrap_or(0)
     }
 
+    #[inline]
     pub fn u16(&self, field: usize) -> u16 {
-        let pos = self.offset + field;
-        if pos + 2 > self.data.len() {
+        let Some(pos) = self.offset.checked_add(field) else {
             return 0;
-        }
-        u16::from_le_bytes(self.data[pos..pos + 2].try_into().unwrap())
+        };
+        let Some(b) = self.data.get(pos..pos + 2) else {
+            return 0;
+        };
+        u16::from_le_bytes([b[0], b[1]])
     }
 
+    #[inline]
     pub fn u32(&self, field: usize) -> u32 {
-        let pos = self.offset + field;
-        if pos + 4 > self.data.len() {
+        let Some(pos) = self.offset.checked_add(field) else {
             return 0;
-        }
-        u32::from_le_bytes(self.data[pos..pos + 4].try_into().unwrap())
+        };
+        let Some(b) = self.data.get(pos..pos + 4) else {
+            return 0;
+        };
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
     }
 
+    #[inline]
     pub fn u64(&self, field: usize) -> u64 {
-        let pos = self.offset + field;
-        if pos + 8 > self.data.len() {
+        let Some(pos) = self.offset.checked_add(field) else {
             return 0;
-        }
-        u64::from_le_bytes(self.data[pos..pos + 8].try_into().unwrap())
+        };
+        let Some(b) = self.data.get(pos..pos + 8) else {
+            return 0;
+        };
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     }
 
+    #[inline]
     pub fn i8(&self, field: usize) -> i8 {
         self.u8(field) as i8
     }
+    #[inline]
     pub fn i16(&self, field: usize) -> i16 {
         self.u16(field) as i16
     }
+    #[inline]
     pub fn i32(&self, field: usize) -> i32 {
         self.u32(field) as i32
     }
+    #[inline]
     pub fn i64(&self, field: usize) -> i64 {
         self.u64(field) as i64
     }
+    #[inline]
     pub fn f32(&self, field: usize) -> f32 {
         f32::from_bits(self.u32(field))
     }
+    #[inline]
     pub fn f64(&self, field: usize) -> f64 {
         f64::from_bits(self.u64(field))
     }
 
     /// UTF-8 text at `field`. Invalid UTF-8 reads as empty rather than
     /// panicking — a hostile peer must never crash a reader.
+    #[inline]
     pub fn text(&self, field: usize) -> &'a str {
         std::str::from_utf8(self.bytes(field)).unwrap_or("")
     }
@@ -176,25 +204,27 @@ impl<'a> Object<'a> {
     /// is rejected outright, since a payload can never legitimately
     /// live at offsets `0..HEADER_SIZE`. Without that rule a backward
     /// pointer could alias the header and leak the version/flags words.
+    #[inline]
     pub fn bytes(&self, field: usize) -> &'a [u8] {
-        let pos = self.offset + field;
-        if pos + 4 > self.data.len() {
+        let Some(pos) = self.offset.checked_add(field) else {
             return &[];
-        }
-        let rel = u32::from_le_bytes(self.data[pos..pos + 4].try_into().unwrap()) as usize;
+        };
+        let Some(slot) = self.data.get(pos..pos + 8) else {
+            return &[];
+        };
+        let rel = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]) as usize;
         if rel == 0 {
             return &[];
         }
-        let len_pos = pos + 4;
-        if len_pos + 4 > self.data.len() {
-            return &[];
-        }
-        let len = u32::from_le_bytes(self.data[len_pos..len_pos + 4].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes([slot[4], slot[5], slot[6], slot[7]]) as usize;
         let abs = pos.saturating_add(rel);
-        if abs < HEADER_SIZE || abs.saturating_add(len) > self.data.len() {
+        if abs < HEADER_SIZE {
             return &[];
         }
-        &self.data[abs..abs + len]
+        let Some(end) = abs.checked_add(len) else {
+            return &[];
+        };
+        self.data.get(abs..end).unwrap_or(&[])
     }
 
     /// A nested object at `field`.
@@ -203,12 +233,15 @@ impl<'a> Object<'a> {
     /// nested object before its parent, leaving the payload earlier in
     /// the segment. Any absolute target inside the wire header is still
     /// rejected.
+    #[inline]
     pub fn object(&self, field: usize) -> Object<'a> {
-        let pos = self.offset + field;
-        if pos + 4 > self.data.len() {
+        let Some(pos) = self.offset.checked_add(field) else {
             return Object::default();
-        }
-        let rel = u32::from_le_bytes(self.data[pos..pos + 4].try_into().unwrap()) as i32;
+        };
+        let Some(slot) = self.data.get(pos..pos + 4) else {
+            return Object::default();
+        };
+        let rel = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]) as i32;
         if rel == 0 {
             return Object::default();
         }
@@ -228,16 +261,19 @@ impl<'a> Object<'a> {
     /// `length = 0xFFFFFFFF` would otherwise let a `for i in 0..len`
     /// consumer spin 4G times even though every element accessor
     /// returns zero.
+    #[inline]
     pub fn list(&self, field: usize) -> List<'a> {
-        let pos = self.offset + field;
-        if pos + 8 > self.data.len() {
+        let Some(pos) = self.offset.checked_add(field) else {
             return List::default();
-        }
-        let rel = u32::from_le_bytes(self.data[pos..pos + 4].try_into().unwrap()) as i32;
+        };
+        let Some(slot) = self.data.get(pos..pos + 8) else {
+            return List::default();
+        };
+        let rel = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]) as i32;
         if rel == 0 {
             return List::default();
         }
-        let len = u32::from_le_bytes(self.data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes([slot[4], slot[5], slot[6], slot[7]]) as usize;
         if len > self.data.len() {
             return List::default();
         }
@@ -262,50 +298,61 @@ pub struct List<'a> {
 }
 
 impl<'a> List<'a> {
+    #[inline]
     pub fn len(&self) -> usize {
         self.length
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }
+    #[inline]
     pub fn is_null(&self) -> bool {
         self.data.is_empty()
     }
 
+    #[inline]
     pub fn u8(&self, i: usize) -> u8 {
         if i >= self.length {
             return 0;
         }
-        let pos = self.offset + i;
-        if pos >= self.data.len() {
-            return 0;
-        }
-        self.data[pos]
+        self.offset
+            .checked_add(i)
+            .and_then(|pos| self.data.get(pos))
+            .copied()
+            .unwrap_or(0)
     }
 
+    #[inline]
     pub fn u32(&self, i: usize) -> u32 {
         if i >= self.length {
             return 0;
         }
-        let pos = self.offset + i * 4;
-        if pos + 4 > self.data.len() {
+        let Some(pos) = i.checked_mul(4).and_then(|o| self.offset.checked_add(o)) else {
             return 0;
-        }
-        u32::from_le_bytes(self.data[pos..pos + 4].try_into().unwrap())
+        };
+        let Some(b) = self.data.get(pos..pos + 4) else {
+            return 0;
+        };
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
     }
 
+    #[inline]
     pub fn u64(&self, i: usize) -> u64 {
         if i >= self.length {
             return 0;
         }
-        let pos = self.offset + i * 8;
-        if pos + 8 > self.data.len() {
+        let Some(pos) = i.checked_mul(8).and_then(|o| self.offset.checked_add(o)) else {
             return 0;
-        }
-        u64::from_le_bytes(self.data[pos..pos + 8].try_into().unwrap())
+        };
+        let Some(b) = self.data.get(pos..pos + 8) else {
+            return 0;
+        };
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     }
 
     /// Element `i` of a struct list with the given stride.
+    #[inline]
     pub fn object(&self, i: usize, elem_size: usize) -> Object<'a> {
         if i >= self.length {
             return Object::default();
@@ -317,29 +364,33 @@ impl<'a> List<'a> {
     }
 
     /// The list's raw bytes (byte lists).
+    #[inline]
     pub fn bytes(&self) -> &'a [u8] {
-        if self.data.is_empty() || self.offset + self.length > self.data.len() {
+        if self.data.is_empty() {
             return &[];
         }
-        &self.data[self.offset..self.offset + self.length]
+        let Some(end) = self.offset.checked_add(self.length) else {
+            return &[];
+        };
+        self.data.get(self.offset..end).unwrap_or(&[])
     }
 }
 
 // ── write side ──────────────────────────────────────────────────────
 
-/// Builds a ZAP message: a growable buffer whose `pos` is the
+/// Builds a ZAP message: a growable buffer whose `buf.len()` is the
 /// high-water mark. The 16-byte header is reserved up front and
 /// patched by [`Builder::finish`].
 #[derive(Debug)]
 pub struct Builder {
     buf: Vec<u8>,
-    pos: usize,
     root_offset: usize,
 }
 
 impl Builder {
     /// A builder emitting a v1 header — the baseline this runtime uses
     /// for plain messages.
+    #[inline]
     pub fn new(capacity: usize) -> Self {
         Self::with_version(capacity, VERSION)
     }
@@ -347,49 +398,43 @@ impl Builder {
     /// A builder emitting a v2 header — what the RPC call envelope and
     /// the transport framing use, so the bytes match the other language
     /// runtimes exactly.
+    #[inline]
     pub fn v2(capacity: usize) -> Self {
         Self::with_version(capacity, VERSION2)
     }
 
+    #[inline]
     fn with_version(capacity: usize, version: u16) -> Self {
         let cap = if capacity < HEADER_SIZE {
             256
         } else {
             capacity
         };
-        let mut buf = vec![0u8; cap];
-        buf[0..4].copy_from_slice(&MAGIC);
-        buf[4..6].copy_from_slice(&version.to_le_bytes());
+        let mut buf = Vec::with_capacity(cap);
+        let mut hdr = [0u8; HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&MAGIC);
+        hdr[4..6].copy_from_slice(&version.to_le_bytes());
+        buf.extend_from_slice(&hdr);
         Builder {
             buf,
-            pos: HEADER_SIZE,
             root_offset: 0,
         }
     }
 
-    /// Reset for reuse; the header stays.
+    /// Reset for reuse; the header magic and version stay.
+    #[inline]
     pub fn reset(&mut self) {
-        self.pos = HEADER_SIZE;
+        self.buf.truncate(HEADER_SIZE);
+        self.buf[6..HEADER_SIZE].fill(0);
         self.root_offset = 0;
     }
 
-    fn grow(&mut self, n: usize) {
-        if self.pos + n <= self.buf.len() {
-            return;
-        }
-        let mut new_cap = self.buf.len() * 2;
-        if new_cap < self.pos + n {
-            new_cap = self.pos + n;
-        }
-        self.buf.resize(new_cap, 0);
-    }
-
+    #[inline]
     fn align(&mut self, alignment: usize) {
-        let padding = (alignment - (self.pos % alignment)) % alignment;
-        self.grow(padding);
-        for _ in 0..padding {
-            self.buf[self.pos] = 0;
-            self.pos += 1;
+        debug_assert!(alignment.is_power_of_two());
+        let rem = self.buf.len() & (alignment - 1);
+        if rem != 0 {
+            self.buf.resize(self.buf.len() + (alignment - rem), 0);
         }
     }
 
@@ -399,41 +444,44 @@ impl Builder {
     /// fields may be set in any order and any variable tail written
     /// afterwards lands AFTER the whole fixed section — never
     /// interleaved with a field that has not been written yet.
+    #[inline]
     pub fn object(&mut self, data_size: usize) -> ObjectBuilder<'_> {
         self.align(ALIGNMENT);
-        let start = self.pos;
-        let mut ob = ObjectBuilder {
+        let start = self.buf.len();
+        self.buf.resize(start + data_size, 0);
+        ObjectBuilder {
             b: self,
             start,
-            data_size,
-            deferred: Vec::new(),
-        };
-        ob.ensure(data_size);
-        ob
+            fixed_end: data_size,
+            var_fields_inline: [0; 8],
+            var_fields_len: 0,
+            var_fields_extra: None,
+        }
     }
 
     /// Append raw bytes at an aligned position; returns their offset.
+    #[inline]
     pub fn write_bytes(&mut self, data: &[u8]) -> usize {
         if data.is_empty() {
             return 0;
         }
         self.align(ALIGNMENT);
-        let offset = self.pos;
-        self.grow(data.len());
-        self.buf[self.pos..self.pos + data.len()].copy_from_slice(data);
-        self.pos += data.len();
+        let offset = self.buf.len();
+        self.buf.extend_from_slice(data);
         offset
     }
 
     /// Append a string; returns its offset.
+    #[inline]
     pub fn write_text(&mut self, s: &str) -> usize {
         self.write_bytes(s.as_bytes())
     }
 
     /// Start a list with the given element stride.
+    #[inline]
     pub fn list(&mut self, elem_size: usize) -> ListBuilder<'_> {
         self.align(ALIGNMENT);
-        let start = self.pos;
+        let start = self.buf.len();
         ListBuilder {
             b: self,
             start,
@@ -443,16 +491,17 @@ impl Builder {
     }
 
     /// Finalize: patch root offset + size and return the message.
+    #[inline]
     pub fn finish(mut self) -> Vec<u8> {
         let root = self.root_offset as u32;
-        let size = self.pos as u32;
+        let size = self.buf.len() as u32;
         self.buf[8..12].copy_from_slice(&root.to_le_bytes());
         self.buf[12..16].copy_from_slice(&size.to_le_bytes());
-        self.buf.truncate(self.pos);
         self.buf
     }
 
     /// Finalize with the header flags word set.
+    #[inline]
     pub fn finish_with_flags(mut self, flags: u16) -> Vec<u8> {
         self.buf[6..8].copy_from_slice(&flags.to_le_bytes());
         self.finish()
@@ -464,75 +513,146 @@ impl Builder {
 pub struct ObjectBuilder<'b> {
     b: &'b mut Builder,
     start: usize,
-    data_size: usize,
-    deferred: Vec<(usize, Vec<u8>)>,
+    fixed_end: usize,
+    var_fields_inline: [u16; 8],
+    var_fields_len: u8,
+    var_fields_extra: Option<Vec<usize>>,
 }
 
 impl ObjectBuilder<'_> {
+    #[inline]
     fn ensure(&mut self, end: usize) {
-        let needed = self.start + end;
-        if needed > self.b.pos {
-            self.b.grow(needed - self.b.pos);
-            for i in self.b.pos..needed {
-                self.b.buf[i] = 0;
-            }
-            self.b.pos = needed;
+        if end > self.fixed_end {
+            self.extend_fixed(end);
         }
     }
 
+    #[cold]
+    fn extend_fixed(&mut self, end: usize) {
+        let delta = end - self.fixed_end;
+        let tail_start = self.start + self.fixed_end;
+        let cur_len = self.b.buf.len();
+        if tail_start == cur_len {
+            self.b.buf.resize(self.start + end, 0);
+        } else {
+            // Rare fallback: a caller wrote beyond the declared `data_size`
+            // after variable fields were already appended. Shift the tail
+            // right by `delta` and bump each recorded relative offset so
+            // the wire bytes stay identical to deferred flushing.
+            self.b.buf.resize(cur_len + delta, 0);
+            self.b
+                .buf
+                .copy_within(tail_start..cur_len, tail_start + delta);
+            self.b.buf[tail_start..tail_start + delta].fill(0);
+            let inline_len = self.var_fields_len as usize;
+            for i in 0..inline_len {
+                let field = self.var_fields_inline[i] as usize;
+                let p = self.start + field;
+                let rel = i32::from_le_bytes(self.b.buf[p..p + 4].try_into().unwrap());
+                if rel != 0 {
+                    let new_rel = rel + delta as i32;
+                    self.b.buf[p..p + 4].copy_from_slice(&new_rel.to_le_bytes());
+                }
+            }
+            if let Some(extra) = &self.var_fields_extra {
+                for &field in extra {
+                    let p = self.start + field;
+                    let rel = i32::from_le_bytes(self.b.buf[p..p + 4].try_into().unwrap());
+                    if rel != 0 {
+                        let new_rel = rel + delta as i32;
+                        self.b.buf[p..p + 4].copy_from_slice(&new_rel.to_le_bytes());
+                    }
+                }
+            }
+        }
+        self.fixed_end = end;
+    }
+
+    #[inline]
+    fn record_var_field(&mut self, field: usize) {
+        let len = self.var_fields_len as usize;
+        if let Ok(f16) = u16::try_from(field) {
+            if self.var_fields_inline[..len].contains(&f16) {
+                return;
+            }
+            if len < self.var_fields_inline.len() {
+                self.var_fields_inline[len] = f16;
+                self.var_fields_len = (len + 1) as u8;
+                return;
+            }
+        }
+        let extra = self.var_fields_extra.get_or_insert_with(Vec::new);
+        if !extra.contains(&field) {
+            extra.push(field);
+        }
+    }
+
+    #[inline]
     pub fn set_bool(&mut self, field: usize, v: bool) {
         self.set_u8(field, u8::from(v));
     }
 
+    #[inline]
     pub fn set_u8(&mut self, field: usize, v: u8) {
         self.ensure(field + 1);
         self.b.buf[self.start + field] = v;
     }
 
+    #[inline]
     pub fn set_u16(&mut self, field: usize, v: u16) {
         self.ensure(field + 2);
         let p = self.start + field;
         self.b.buf[p..p + 2].copy_from_slice(&v.to_le_bytes());
     }
 
+    #[inline]
     pub fn set_u32(&mut self, field: usize, v: u32) {
         self.ensure(field + 4);
         let p = self.start + field;
         self.b.buf[p..p + 4].copy_from_slice(&v.to_le_bytes());
     }
 
+    #[inline]
     pub fn set_u64(&mut self, field: usize, v: u64) {
         self.ensure(field + 8);
         let p = self.start + field;
         self.b.buf[p..p + 8].copy_from_slice(&v.to_le_bytes());
     }
 
+    #[inline]
     pub fn set_i8(&mut self, field: usize, v: i8) {
         self.set_u8(field, v as u8);
     }
+    #[inline]
     pub fn set_i16(&mut self, field: usize, v: i16) {
         self.set_u16(field, v as u16);
     }
+    #[inline]
     pub fn set_i32(&mut self, field: usize, v: i32) {
         self.set_u32(field, v as u32);
     }
+    #[inline]
     pub fn set_i64(&mut self, field: usize, v: i64) {
         self.set_u64(field, v as u64);
     }
+    #[inline]
     pub fn set_f32(&mut self, field: usize, v: f32) {
         self.set_u32(field, v.to_bits());
     }
+    #[inline]
     pub fn set_f64(&mut self, field: usize, v: f64) {
         self.set_u64(field, v.to_bits());
     }
 
+    #[inline]
     pub fn set_text(&mut self, field: usize, v: &str) {
         self.set_bytes(field, v.as_bytes());
     }
 
-    /// Set a bytes field. The payload is written after the fixed
-    /// section by [`ObjectBuilder::finish`]; only the length is stored
-    /// now, and the relative offset is patched then.
+    /// Set a bytes field. Appends the payload directly after the fixed
+    /// section with zero intermediate copies or heap allocations, and
+    /// writes `(rel_offset, length)` into the field slot.
+    #[inline]
     pub fn set_bytes(&mut self, field: usize, v: &[u8]) {
         self.ensure(field + 8);
         let p = self.start + field;
@@ -540,12 +660,16 @@ impl ObjectBuilder<'_> {
             self.b.buf[p..p + 8].fill(0);
             return;
         }
-        self.deferred.push((field, v.to_vec()));
-        let len = v.len() as u32;
-        self.b.buf[p + 4..p + 8].copy_from_slice(&len.to_le_bytes());
+        let data_pos = self.b.buf.len();
+        self.b.buf.extend_from_slice(v);
+        let rel = (data_pos as i64 - p as i64) as i32;
+        self.b.buf[p..p + 4].copy_from_slice(&rel.to_le_bytes());
+        self.b.buf[p + 4..p + 8].copy_from_slice(&(v.len() as u32).to_le_bytes());
+        self.record_var_field(field);
     }
 
     /// Point `field` at an already-built nested object.
+    #[inline]
     pub fn set_object(&mut self, field: usize, obj_offset: usize) {
         self.ensure(field + 4);
         let p = self.start + field;
@@ -558,6 +682,7 @@ impl ObjectBuilder<'_> {
     }
 
     /// Point `field` at an already-built list.
+    #[inline]
     pub fn set_list(&mut self, field: usize, list_offset: usize, length: usize) {
         self.ensure(field + 8);
         let p = self.start + field;
@@ -570,33 +695,17 @@ impl ObjectBuilder<'_> {
         self.b.buf[p + 4..p + 8].copy_from_slice(&(length as u32).to_le_bytes());
     }
 
-    fn flush(&mut self) -> usize {
-        self.ensure(self.data_size);
-        let deferred = std::mem::take(&mut self.deferred);
-        for (field, data) in deferred {
-            let data_pos = self.b.pos;
-            self.b.grow(data.len());
-            self.b.buf[data_pos..data_pos + data.len()].copy_from_slice(&data);
-            self.b.pos += data.len();
-
-            let field_abs = self.start + field;
-            let rel = (data_pos as i64 - field_abs as i64) as i32;
-            self.b.buf[field_abs..field_abs + 4].copy_from_slice(&rel.to_le_bytes());
-        }
+    /// Finalize this object and return its offset within the message.
+    #[inline]
+    pub fn finish(self) -> usize {
         self.start
     }
 
-    /// Write the deferred payloads and patch their offsets; returns the
-    /// object's position.
-    pub fn finish(mut self) -> usize {
-        self.flush()
-    }
-
     /// [`ObjectBuilder::finish`], and make this object the message root.
-    pub fn finish_as_root(mut self) -> usize {
-        let offset = self.flush();
-        self.b.root_offset = offset;
-        offset
+    #[inline]
+    pub fn finish_as_root(self) -> usize {
+        self.b.root_offset = self.start;
+        self.start
     }
 }
 
@@ -610,43 +719,38 @@ pub struct ListBuilder<'b> {
 }
 
 impl ListBuilder<'_> {
+    #[inline]
     pub fn elem_size(&self) -> usize {
         self.elem_size
     }
 
+    #[inline]
     pub fn add_u8(&mut self, v: u8) {
-        self.b.grow(1);
-        self.b.buf[self.b.pos] = v;
-        self.b.pos += 1;
+        self.b.buf.push(v);
         self.count += 1;
     }
 
+    #[inline]
     pub fn add_u32(&mut self, v: u32) {
-        self.b.grow(4);
-        let p = self.b.pos;
-        self.b.buf[p..p + 4].copy_from_slice(&v.to_le_bytes());
-        self.b.pos += 4;
+        self.b.buf.extend_from_slice(&v.to_le_bytes());
         self.count += 1;
     }
 
+    #[inline]
     pub fn add_u64(&mut self, v: u64) {
-        self.b.grow(8);
-        let p = self.b.pos;
-        self.b.buf[p..p + 8].copy_from_slice(&v.to_le_bytes());
-        self.b.pos += 8;
+        self.b.buf.extend_from_slice(&v.to_le_bytes());
         self.count += 1;
     }
 
     /// Append raw bytes (byte lists); each byte counts as an element.
+    #[inline]
     pub fn add_bytes(&mut self, data: &[u8]) {
-        self.b.grow(data.len());
-        let p = self.b.pos;
-        self.b.buf[p..p + data.len()].copy_from_slice(data);
-        self.b.pos += data.len();
+        self.b.buf.extend_from_slice(data);
         self.count += data.len();
     }
 
     /// Returns `(offset, length)` for [`ObjectBuilder::set_list`].
+    #[inline]
     pub fn finish(self) -> (usize, usize) {
         (self.start, self.count)
     }
@@ -765,5 +869,45 @@ mod tests {
         bytes[4..6].copy_from_slice(&VERSION.to_le_bytes());
         // size = 0
         assert!(Message::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn under_declared_data_size_shifts_tail_and_patches_offsets() {
+        let mut b = Builder::new(64);
+        {
+            // Declare only 8 bytes, write bytes at 0, then extend fixed section to 16.
+            let mut ob = b.object(8);
+            ob.set_bytes(0, b"hello");
+            ob.set_u32(12, 0x1234_5678);
+            ob.finish_as_root();
+        }
+        let bytes = b.finish();
+        let m = Message::parse(&bytes).unwrap();
+        let r = m.root();
+        assert_eq!(r.bytes(0), b"hello");
+        assert_eq!(r.u32(12), 0x1234_5678);
+    }
+
+    #[test]
+    fn builder_reset_reuses_buffer_cleanly() {
+        let mut b = Builder::new(64);
+        {
+            let mut ob = b.object(16);
+            ob.set_u32(0, 1);
+            ob.set_bytes(8, b"first");
+            ob.finish_as_root();
+        }
+        b.reset();
+        {
+            let mut ob = b.object(16);
+            ob.set_u32(0, 2);
+            ob.set_bytes(8, b"second");
+            ob.finish_as_root();
+        }
+        let bytes = b.finish();
+        let m = Message::parse(&bytes).unwrap();
+        assert_eq!(m.flags(), 0);
+        assert_eq!(m.root().u32(0), 2);
+        assert_eq!(m.root().bytes(8), b"second");
     }
 }
