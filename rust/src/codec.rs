@@ -5,14 +5,14 @@
 //! bound check and growth rule is deliberately identical, because the
 //! two runtimes must emit byte-identical buffers and must AGREE on
 //! accept/reject for every input — honest and adversarial. The proof
-//! lives in `tests/crosswire.rs`, which pins Go's actual output.
+//! lives in `tests/conformance.rs`, which pins Go's actual output.
 //!
 //! Layout: fixed-size fields sit at compile-time offsets inside a
 //! struct's fixed section; variable-length fields (`bytes` / `text`)
 //! occupy an `(offset: u32, length: u32)` pair at their slot, where
 //! `offset` is RELATIVE to the position of the offset cell itself.
 
-use crate::wire::{WireError, HEADER_SIZE, MAGIC, VERSION, VERSION2};
+use crate::frame::{Error, HEADER_SIZE, MAGIC, VERSION, VERSION2};
 
 /// Data-segment alignment, in bytes.
 pub const ALIGNMENT: usize = 8;
@@ -33,25 +33,25 @@ impl<'a> Message<'a> {
     /// The declared size must be at least the header — a `size = 0`
     /// buffer would otherwise pass and then index an empty slice.
     #[inline]
-    pub fn parse(data: &'a [u8]) -> Result<Self, WireError> {
+    pub fn parse(data: &'a [u8]) -> Result<Self, Error> {
         let Some(hdr): Option<&[u8; HEADER_SIZE]> =
             data.get(..HEADER_SIZE).and_then(|s| s.try_into().ok())
         else {
-            return Err(WireError::ShortHeader {
+            return Err(Error::ShortHeader {
                 want: HEADER_SIZE,
                 got: data.len(),
             });
         };
         if hdr[0..4] != MAGIC {
-            return Err(WireError::InvalidMagic);
+            return Err(Error::InvalidMagic);
         }
         let version = u16::from_le_bytes([hdr[4], hdr[5]]);
         if version != VERSION && version != VERSION2 {
-            return Err(WireError::InvalidVersion(version));
+            return Err(Error::InvalidVersion(version));
         }
         let size = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
         if size < HEADER_SIZE || size > data.len() {
-            return Err(WireError::ShortBody {
+            return Err(Error::ShortBody {
                 want: size,
                 got: data.len(),
             });

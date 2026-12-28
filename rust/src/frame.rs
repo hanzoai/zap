@@ -1,4 +1,4 @@
-//! ZAP binary wire format — the message header, and framed message I/O.
+//! ZAP binary frame format — the 16-byte message header and framed message I/O.
 //!
 //! Aligned with `github.com/zap-proto/go@v1.8.2` (the Go reference):
 //!
@@ -18,6 +18,7 @@
 //! All multi-byte integers are little-endian. This module owns the
 //! HEADER only; [`crate::codec`] walks the data segment.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 
 /// Magic bytes identifying a ZAP message: `ZAP\0`.
@@ -26,17 +27,12 @@ pub const MAGIC: [u8; 4] = [b'Z', b'A', b'P', 0];
 /// Header size in bytes.
 pub const HEADER_SIZE: usize = 16;
 
-/// The wire version this runtime's [`crate::codec::Builder`] emits for a
-/// plain message. Two schema generations share one data-segment encoding
-/// and differ only in the meaning of the leading struct byte, so a reader
-/// ACCEPTS both — a consumer that needs a specific generation gates on
-/// [`Header::version`] after decoding.
+/// Version 1 emitted by [`crate::codec::Builder`] for a plain message.
 pub const VERSION: u16 = 1;
 
-/// The wire version the RPC call envelope and the transport framing use
+/// Version 2 used by RPC call/response envelopes and transport framing
 /// (see [`crate::rpc`]). Byte-identical data segment; only header byte 4
-/// differs. `github.com/zap-proto/go`'s `NewBuilderV2` emits this, so a
-/// reader that rejects it cannot read a single Go RPC envelope.
+/// differs.
 pub const VERSION2: u16 = 2;
 
 /// Maximum message size — 16 MiB. Matches Go reference.
@@ -58,23 +54,52 @@ impl Flags {
     }
 }
 
-/// ZAP wire errors.
-#[derive(Debug, thiserror::Error)]
-pub enum WireError {
-    #[error("zap: invalid magic bytes")]
+/// ZAP protocol and framing errors.
+#[derive(Debug)]
+pub enum Error {
     InvalidMagic,
-    #[error("zap: unsupported version {0}")]
     InvalidVersion(u16),
-    #[error("zap: message size {got} exceeds limit {max}")]
     SizeExceeded { got: usize, max: usize },
-    #[error("zap: short read — header expects {want}, got {got}")]
     ShortHeader { want: usize, got: usize },
-    #[error("zap: short read — body expects {want}, got {got}")]
     ShortBody { want: usize, got: usize },
-    #[error("zap: connection closed")]
     Closed,
-    #[error("zap: io: {0}")]
-    Io(#[from] io::Error),
+    Io(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::InvalidMagic => f.write_str("zap: invalid magic bytes"),
+            Error::InvalidVersion(v) => write!(f, "zap: unsupported version {v}"),
+            Error::SizeExceeded { got, max } => {
+                write!(f, "zap: message size {got} exceeds limit {max}")
+            }
+            Error::ShortHeader { want, got } => {
+                write!(f, "zap: short read — header expects {want}, got {got}")
+            }
+            Error::ShortBody { want, got } => {
+                write!(f, "zap: short read — body expects {want}, got {got}")
+            }
+            Error::Closed => f.write_str("zap: connection closed"),
+            Error::Io(e) => write!(f, "zap: io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    #[inline]
+    fn from(e: io::Error) -> Self {
+        Error::Io(e)
+    }
 }
 
 /// Decoded header — the framing metadata, not the payload.
@@ -101,27 +126,27 @@ impl Header {
 
     /// Decode a 16-byte buffer into a header. Validates magic + version.
     #[inline]
-    pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
+    pub fn decode(buf: &[u8]) -> Result<Self, Error> {
         let Some(hdr): Option<&[u8; HEADER_SIZE]> =
             buf.get(..HEADER_SIZE).and_then(|s| s.try_into().ok())
         else {
-            return Err(WireError::ShortHeader {
+            return Err(Error::ShortHeader {
                 want: HEADER_SIZE,
                 got: buf.len(),
             });
         };
         if hdr[0..4] != MAGIC {
-            return Err(WireError::InvalidMagic);
+            return Err(Error::InvalidMagic);
         }
         let version = u16::from_le_bytes([hdr[4], hdr[5]]);
         if version != VERSION && version != VERSION2 {
-            return Err(WireError::InvalidVersion(version));
+            return Err(Error::InvalidVersion(version));
         }
         let flags = Flags(u16::from_le_bytes([hdr[6], hdr[7]]));
         let root_offset = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
         let size = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
         if (size as usize) > MAX_SIZE {
-            return Err(WireError::SizeExceeded {
+            return Err(Error::SizeExceeded {
                 got: size as usize,
                 max: MAX_SIZE,
             });
@@ -136,26 +161,19 @@ impl Header {
 }
 
 /// Read one complete ZAP message (header + data segment) from a reader.
-///
-/// A ZAP message is SELF-DELIMITING — the header's `size` says how long
-/// it is — so this is all that is needed to pull messages off a stream,
-/// a file, or a pipe. [`crate::transport`] adds a length+direction
-/// prefix on top because a CONNECTION additionally has to say whether a
-/// message is a call or an answer; the message itself never carries
-/// that.
-pub fn read_frame<R: Read>(r: &mut R) -> Result<(Header, Vec<u8>), WireError> {
+pub fn read_frame<R: Read>(r: &mut R) -> Result<(Header, Vec<u8>), Error> {
     let mut hdr_buf = [0u8; HEADER_SIZE];
     r.read_exact(&mut hdr_buf)?;
     let hdr = Header::decode(&hdr_buf)?;
 
     let body_len = (hdr.size as usize)
         .checked_sub(HEADER_SIZE)
-        .ok_or(WireError::ShortBody {
+        .ok_or(Error::ShortBody {
             want: HEADER_SIZE,
             got: hdr.size as usize,
         })?;
     let mut body = vec![0u8; body_len];
-    r.read_exact(&mut body).map_err(|_| WireError::ShortBody {
+    r.read_exact(&mut body).map_err(|_| Error::ShortBody {
         want: body_len,
         got: 0,
     })?;
@@ -168,10 +186,10 @@ pub fn write_frame<W: Write>(
     flags: Flags,
     root_offset: u32,
     body: &[u8],
-) -> Result<(), WireError> {
+) -> Result<(), Error> {
     let total = HEADER_SIZE + body.len();
     if total > MAX_SIZE {
-        return Err(WireError::SizeExceeded {
+        return Err(Error::SizeExceeded {
             got: total,
             max: MAX_SIZE,
         });
@@ -193,7 +211,7 @@ pub fn write_frame<W: Write>(
     while idx < slices.len() {
         let n = w.write_vectored(&slices[idx..])?;
         if n == 0 {
-            return Err(WireError::Io(io::Error::new(
+            return Err(Error::Io(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "failed to write whole ZAP frame",
             )));
@@ -243,10 +261,7 @@ mod tests {
     fn rejects_bad_magic() {
         let mut bytes = [0u8; HEADER_SIZE];
         bytes[0..4].copy_from_slice(b"NOPE");
-        assert!(matches!(
-            Header::decode(&bytes),
-            Err(WireError::InvalidMagic)
-        ));
+        assert!(matches!(Header::decode(&bytes), Err(Error::InvalidMagic)));
     }
 
     #[test]
@@ -259,15 +274,12 @@ mod tests {
         };
         assert!(matches!(
             Header::decode(&hdr.encode()),
-            Err(WireError::InvalidVersion(99))
+            Err(Error::InvalidVersion(99))
         ));
     }
 
-    /// The Go RPC envelope is a v2 header. A reader that takes v1 only
-    /// cannot read a single call off the wire — this is the gap that
-    /// made the Rust side unable to talk to `zap-proto/go` at all.
     #[test]
-    fn accepts_both_wire_versions() {
+    fn accepts_both_versions() {
         for v in [VERSION, VERSION2] {
             let hdr = Header {
                 version: v,
@@ -290,10 +302,6 @@ mod tests {
         assert_eq!(got, body);
     }
 
-    /// End-to-end through the zapc-generated bindings. Builds a
-    /// `KeysSubscribe` via the writer, wraps in a ZAP frame, reads
-    /// back zero-copy via the reader. Proves the codegen output and
-    /// the wire layer compose.
     #[test]
     fn proto_roundtrip() {
         use crate::schema::keys_subscribe;
@@ -327,12 +335,10 @@ mod tests {
         let mut cur = std::io::Cursor::new(&bytes);
         assert!(matches!(
             read_frame(&mut cur),
-            Err(WireError::ShortBody { want: 16, got: 8 })
+            Err(Error::ShortBody { want: 16, got: 8 })
         ));
     }
 
-    /// Variable-length payload (Text + Data) — exercises the relative
-    /// offset encoding that lives at the field slot.
     #[test]
     fn proto_keys_snapshot_with_payload() {
         use crate::schema::keys_snapshot;

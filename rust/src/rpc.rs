@@ -5,7 +5,7 @@
 //! `github.com/zap-proto/go@v1.8.2`'s `rpc` package. A request built here
 //! is decoded by Go's `ParseRequest`, and a response built by Go's
 //! `BuildResponse` is decoded by [`parse_response`] here.
-//! `tests/crosswire.rs` pins Go's actual output as the assertion.
+//! `tests/conformance.rs` pins Go's actual output as the assertion.
 //!
 //! Request object (fixed size 28):
 //!
@@ -30,10 +30,13 @@
 //! (`msg_type = flags >> 8`).
 
 use crate::codec::Message;
-use crate::wire::{WireError, HEADER_SIZE, MAGIC, VERSION2};
+use crate::frame::{Error, HEADER_SIZE, MAGIC, VERSION2};
+#[cfg(feature = "async")]
 use async_trait::async_trait;
+#[cfg(feature = "async")]
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(feature = "async")]
 use std::sync::{Arc, Mutex};
 
 /// This service's ZAP message-type slot, carried in the high byte of
@@ -188,7 +191,7 @@ pub fn build_request(c: &Call) -> Vec<u8> {
 
 /// Decode a router-tagged request message without allocating.
 #[inline]
-pub fn parse_request_ref(msg: &[u8]) -> Result<CallRef<'_>, WireError> {
+pub fn parse_request_ref(msg: &[u8]) -> Result<CallRef<'_>, Error> {
     let m = Message::parse(msg)?;
     let r = m.root();
     Ok(CallRef {
@@ -202,7 +205,7 @@ pub fn parse_request_ref(msg: &[u8]) -> Result<CallRef<'_>, WireError> {
 
 /// Decode a router-tagged request message.
 #[inline]
-pub fn parse_request(msg: &[u8]) -> Result<Call, WireError> {
+pub fn parse_request(msg: &[u8]) -> Result<Call, Error> {
     let c = parse_request_ref(msg)?;
     Ok(Call {
         method: c.method,
@@ -244,7 +247,7 @@ pub fn build_response(status: u32, promise_id: u32, body: &[u8]) -> Vec<u8> {
 
 /// Decode a router-tagged response message without allocating.
 #[inline]
-pub fn parse_response_ref(msg: &[u8]) -> Result<ResponseRef<'_>, WireError> {
+pub fn parse_response_ref(msg: &[u8]) -> Result<ResponseRef<'_>, Error> {
     let m = Message::parse(msg)?;
     let r = m.root();
     Ok(ResponseRef {
@@ -256,7 +259,7 @@ pub fn parse_response_ref(msg: &[u8]) -> Result<ResponseRef<'_>, WireError> {
 
 /// Decode a router-tagged response message.
 #[inline]
-pub fn parse_response(msg: &[u8]) -> Result<Response, WireError> {
+pub fn parse_response(msg: &[u8]) -> Result<Response, Error> {
     let r = parse_response_ref(msg)?;
     Ok(Response {
         status: r.status,
@@ -298,6 +301,15 @@ pub struct Session {
 impl Session {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Server-initiated push session whose PromiseIDs start in the upper half
+    /// (`0x8000_0001..`), remaining disjoint from client PromiseIDs (`1..`)
+    /// on untagged transports like Binary WebSockets.
+    pub fn new_server() -> Self {
+        Self {
+            next: AtomicU32::new(0x8000_0000),
+        }
     }
 
     /// Allocate a fresh, unique, non-zero PromiseID.
@@ -346,22 +358,24 @@ impl Session {
 /// Turns a request envelope into a response envelope — the server-side
 /// contract, and the ONE thing [`crate::transport`] serves.
 ///
-/// A plain `Fn(&[u8]) -> Result<Vec<u8>, WireError>` already satisfies
+/// A plain `Fn(&[u8]) -> Result<Vec<u8>, Error>` already satisfies
 /// it (that is the shape a generated `dispatch_<iface>` has), so most
 /// handlers are written as closures. The trait is async because a
 /// [`Pipeliner`] genuinely has to WAIT — a dependent call that arrives
 /// before its target parks until the target answers.
+#[cfg(feature = "async")]
 #[async_trait]
 pub trait Dispatch: Send + Sync + 'static {
-    async fn dispatch(&self, envelope: &[u8]) -> Result<Vec<u8>, WireError>;
+    async fn dispatch(&self, envelope: &[u8]) -> Result<Vec<u8>, Error>;
 }
 
+#[cfg(feature = "async")]
 #[async_trait]
 impl<F> Dispatch for F
 where
-    F: Fn(&[u8]) -> Result<Vec<u8>, WireError> + Send + Sync + 'static,
+    F: Fn(&[u8]) -> Result<Vec<u8>, Error> + Send + Sync + 'static,
 {
-    async fn dispatch(&self, envelope: &[u8]) -> Result<Vec<u8>, WireError> {
+    async fn dispatch(&self, envelope: &[u8]) -> Result<Vec<u8>, Error> {
         self(envelope)
     }
 }
@@ -390,11 +404,13 @@ where
 ///
 /// A parked call is released by its target's resolution, its target's
 /// failure, or [`Pipeliner::finish`] — so it never hangs forever.
+#[cfg(feature = "async")]
 pub struct Pipeliner<D: Dispatch> {
     inner: D,
     state: Mutex<Table>,
 }
 
+#[cfg(feature = "async")]
 #[derive(Default)]
 struct Table {
     resolved: HashMap<u32, Arc<[u8]>>,
@@ -405,6 +421,7 @@ struct Table {
 
 /// A dependent call waiting on its target, plus the channel its own
 /// answer is delivered on.
+#[cfg(feature = "async")]
 struct Parked {
     method: u32,
     promise_id: u32,
@@ -413,9 +430,10 @@ struct Parked {
     answer: tokio::sync::oneshot::Sender<Vec<u8>>,
 }
 
+#[cfg(feature = "async")]
 #[async_trait]
 impl<D: Dispatch> Dispatch for Pipeliner<D> {
-    async fn dispatch(&self, envelope: &[u8]) -> Result<Vec<u8>, WireError> {
+    async fn dispatch(&self, envelope: &[u8]) -> Result<Vec<u8>, Error> {
         let call = parse_request_ref(envelope)?;
         if call.target == NO_TARGET {
             return self.run_envelope(call.promise_id, envelope).await;
@@ -445,11 +463,12 @@ impl<D: Dispatch> Dispatch for Pipeliner<D> {
                     build_request_parts(call.method, call.promise_id, call.target, call.cap, &body);
                 self.run_envelope(call.promise_id, &substituted).await
             }
-            Err(rx) => rx.await.map_err(|_| WireError::Closed),
+            Err(rx) => rx.await.map_err(|_| Error::Closed),
         }
     }
 }
 
+#[cfg(feature = "async")]
 impl<D: Dispatch> Pipeliner<D> {
     pub fn new(inner: D) -> Self {
         Pipeliner {
@@ -484,7 +503,7 @@ impl<D: Dispatch> Pipeliner<D> {
 
     /// Dispatch one already-encoded request envelope, record its answer
     /// under `id`, and release everything parked on that id.
-    async fn run_envelope(&self, id: u32, envelope: &[u8]) -> Result<Vec<u8>, WireError> {
+    async fn run_envelope(&self, id: u32, envelope: &[u8]) -> Result<Vec<u8>, Error> {
         let bytes = match self.inner.dispatch(envelope).await {
             Ok(b) => b,
             Err(e) => {
@@ -515,7 +534,7 @@ impl<D: Dispatch> Pipeliner<D> {
         &'a self,
         id: u32,
         envelope: Vec<u8>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, WireError>> + Send + 'a>>
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, Error>> + Send + 'a>>
     {
         Box::pin(async move { self.run_envelope(id, &envelope).await })
     }
@@ -616,14 +635,16 @@ mod tests {
         assert_ne!(a.id, NO_TARGET);
     }
 
+    #[cfg(feature = "async")]
     fn echo_upper() -> impl Dispatch {
-        |env: &[u8]| -> Result<Vec<u8>, WireError> {
+        |env: &[u8]| -> Result<Vec<u8>, Error> {
             let c = parse_request(env)?;
             let body = String::from_utf8_lossy(&c.payload).to_uppercase();
             Ok(build_response(STATUS_OK, c.promise_id, body.as_bytes()))
         }
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn pipelines_a_dependent_on_a_resolved_target() {
         let p = Pipeliner::new(echo_upper());
@@ -649,6 +670,7 @@ mod tests {
     /// The dependent arrives FIRST. It must park, not fail, and answer
     /// as soon as its target resolves — this is what makes back-to-back
     /// shipping safe when the two calls race on the wire.
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn parks_a_dependent_that_arrives_before_its_target() {
         let p = std::sync::Arc::new(Pipeliner::new(echo_upper()));
@@ -677,6 +699,7 @@ mod tests {
         assert_eq!(r2.body, b"LATE");
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn refuses_a_dependent_on_a_finished_target() {
         let p = Pipeliner::new(echo_upper());
@@ -696,9 +719,10 @@ mod tests {
         assert_eq!(parse_response(&r).unwrap().status, STATUS_BAD_REQUEST);
     }
 
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn refuses_a_dependent_on_a_failed_target() {
-        let deny = |env: &[u8]| -> Result<Vec<u8>, WireError> {
+        let deny = |env: &[u8]| -> Result<Vec<u8>, Error> {
             let c = parse_request(env)?;
             Ok(build_response(STATUS_FORBIDDEN, c.promise_id, &[]))
         };
@@ -720,6 +744,7 @@ mod tests {
     /// A parked dependent must be released — with a refusal — when its
     /// target is finished before it ever resolves. Otherwise the call
     /// hangs for the life of the connection.
+    #[cfg(feature = "async")]
     #[tokio::test]
     async fn finish_releases_an_already_parked_dependent() {
         let p = std::sync::Arc::new(Pipeliner::new(echo_upper()));

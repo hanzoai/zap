@@ -40,8 +40,10 @@
 //! classical-only peer); Rust has no TLS sibling yet. See `README.md`
 //! § Session crypto.
 
+use crate::codec::Message;
+use crate::frame::Error;
 use crate::rpc::{self, Dispatch, Response, Session, NO_TARGET, REQ_PREFIX_LEN};
-use crate::wire::WireError;
+use crate::ws::{self, tokio_ws, WsEvent};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, IoSlice};
@@ -206,9 +208,18 @@ impl AsyncWrite for TransportWrite {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// `[u32 LE len][1B dir][envelope]` (`github.com/zap-proto/go/transport`).
+    Raw,
+    /// RFC 6455 Binary WebSocket (`OP_BIN = 0x2`): 1 binary WS frame == 1 `ZAP\0` v2 envelope.
+    WebSocket { client_side: bool },
+}
+
 struct WriteState {
     half: TransportWrite,
     buf: Vec<u8>,
+    framing: Framing,
 }
 
 /// The byte pipe a [`Conn`] muxes frames over. Blanket-implemented for
@@ -222,6 +233,7 @@ pub struct Conn {
     w: tokio::sync::Mutex<WriteState>,
     pending: Mutex<PendingMap>,
     session: Session,
+    framing: Framing,
     closed: AtomicBool,
     shutdown: tokio::sync::watch::Sender<bool>,
 }
@@ -231,7 +243,7 @@ impl Conn {
     ///
     /// A path (`/run/hanzo/app.sock`) is a Unix socket; anything else
     /// is `host:port`.
-    pub async fn connect(addr: &str) -> Result<Arc<Conn>, WireError> {
+    pub async fn connect(addr: &str) -> Result<Arc<Conn>, Error> {
         Self::connect_serve(addr, None::<NoDispatch>).await
     }
 
@@ -244,43 +256,101 @@ impl Conn {
     pub async fn connect_serve<D: Dispatch>(
         addr: &str,
         dispatch: Option<D>,
-    ) -> Result<Arc<Conn>, WireError> {
+    ) -> Result<Arc<Conn>, Error> {
+        if let Some(rest) = addr.strip_prefix("ws+unix://") {
+            let s = UnixStream::connect(rest).await?;
+            let (rh, mut wh) = s.into_split();
+            let mut reader = BufReader::with_capacity(READ_BUF_CAP, TransportRead::Unix(rh));
+            tokio_ws::connect_handshake(
+                &mut reader,
+                &mut wh,
+                "localhost",
+                "/v1/ws",
+                *b"hanzo-zap-unix!!",
+            )
+            .await?;
+            let framing = Framing::WebSocket { client_side: true };
+            let (conn, rx) = Conn::from_parts(TransportWrite::Unix(wh), framing, Session::new());
+            tokio::spawn(read_loop_ws(
+                conn.clone(),
+                reader,
+                dispatch.map(Arc::new),
+                rx,
+            ));
+            return Ok(conn);
+        }
+        if let Some(rest) = addr.strip_prefix("ws://") {
+            let (host_port, path) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, "/v1/ws"),
+            };
+            let s = TcpStream::connect(host_port).await?;
+            let _ = s.set_nodelay(true);
+            let (rh, mut wh) = s.into_split();
+            let mut reader = BufReader::with_capacity(READ_BUF_CAP, TransportRead::Tcp(rh));
+            tokio_ws::connect_handshake(
+                &mut reader,
+                &mut wh,
+                host_port,
+                path,
+                *b"hanzo-zap-tcp!!!",
+            )
+            .await?;
+            let framing = Framing::WebSocket { client_side: true };
+            let (conn, rx) = Conn::from_parts(TransportWrite::Tcp(wh), framing, Session::new());
+            tokio::spawn(read_loop_ws(
+                conn.clone(),
+                reader,
+                dispatch.map(Arc::new),
+                rx,
+            ));
+            return Ok(conn);
+        }
+
         let stream = if is_path(addr) {
             TransportStream::Unix(UnixStream::connect(addr).await?)
         } else {
             TransportStream::Tcp(TcpStream::connect(addr).await?)
         };
-        let (conn, rd, rx) = Conn::split(stream);
+        let (conn, rd, rx) = Conn::split(stream, Framing::Raw, Session::new());
         tokio::spawn(read_loop(conn.clone(), rd, dispatch.map(Arc::new), rx));
         Ok(conn)
     }
 
     /// Build a connection over an established byte pipe WITHOUT
     /// starting its read loop, and hand back the pieces the loop needs.
-    ///
-    /// The split exists so a server can hand the live `Conn` to the
-    /// code that builds its dispatcher — a handler that can call BACK
-    /// must exist before the first inbound frame is read, or the push
-    /// path would race the first request.
     fn split(
         stream: TransportStream,
+        framing: Framing,
+        session: Session,
     ) -> (Arc<Conn>, TransportRead, tokio::sync::watch::Receiver<bool>) {
         let (rd, w) = stream.into_split();
+        let (conn, rx) = Self::from_parts(w, framing, session);
+        (conn, rd, rx)
+    }
+
+    fn from_parts(
+        w: TransportWrite,
+        framing: Framing,
+        session: Session,
+    ) -> (Arc<Conn>, tokio::sync::watch::Receiver<bool>) {
         let (shutdown, rx) = tokio::sync::watch::channel(false);
         let conn = Arc::new(Conn {
             w: tokio::sync::Mutex::new(WriteState {
                 half: w,
                 buf: Vec::with_capacity(4096),
+                framing,
             }),
             pending: Mutex::new(HashMap::with_capacity_and_hasher(
                 32,
                 BuildHasherDefault::default(),
             )),
-            session: Session::new(),
+            session,
+            framing,
             closed: AtomicBool::new(false),
             shutdown,
         });
-        (conn, rd, rx)
+        (conn, rx)
     }
 
     /// The PromiseID allocator for this connection. A generated client
@@ -300,7 +370,7 @@ impl Conn {
     /// Ship a pre-built request envelope and wait for its answer. This
     /// is the channel contract a generated typed client consumes, and
     /// it is byte-identical to Go's `Conn.Call`.
-    pub async fn call(&self, envelope: &[u8]) -> Result<Response, WireError> {
+    pub async fn call(&self, envelope: &[u8]) -> Result<Response, Error> {
         let call = rpc::parse_request_ref(envelope)?;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(call.promise_id, tx);
@@ -310,26 +380,21 @@ impl Conn {
         }
         // A closed connection drops every pending sender, so a waiter is
         // released with `Closed` rather than hanging.
-        rx.await.map_err(|_| WireError::Closed)
+        rx.await.map_err(|_| Error::Closed)
     }
 
     /// Call `method` with `payload`, allocating this call's PromiseID
     /// from the connection's [`Session`]. This is the hand-written
     /// path; generated clients build their own envelope and use
     /// [`Conn::call`].
-    pub async fn invoke(
-        &self,
-        method: u32,
-        cap: &[u8],
-        payload: &[u8],
-    ) -> Result<Response, WireError> {
+    pub async fn invoke(&self, method: u32, cap: &[u8], payload: &[u8]) -> Result<Response, Error> {
         if self.is_closed() {
-            return Err(WireError::Closed);
+            return Err(Error::Closed);
         }
         let env_len = REQ_PREFIX_LEN + cap.len() + payload.len();
         let frame_len = 1 + env_len;
         if frame_len > MAX_FRAME {
-            return Err(WireError::SizeExceeded {
+            return Err(Error::SizeExceeded {
                 got: frame_len,
                 max: MAX_FRAME,
             });
@@ -346,7 +411,7 @@ impl Conn {
             self.pending.lock().unwrap().remove(&p.id);
             return Err(e);
         }
-        rx.await.map_err(|_| WireError::Closed)
+        rx.await.map_err(|_| Error::Closed)
     }
 
     /// Whether the connection has been torn down — locally by
@@ -357,7 +422,7 @@ impl Conn {
     }
 
     /// Shut the connection down and fail every in-flight call with
-    /// [`WireError::Closed`]. Idempotent.
+    /// [`Error::Closed`]. Idempotent.
     pub fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
@@ -367,29 +432,43 @@ impl Conn {
         self.pending.lock().unwrap().clear();
     }
 
-    async fn write_frame(&self, dir: u8, envelope: &[u8]) -> Result<(), WireError> {
+    async fn write_frame(&self, dir: u8, envelope: &[u8]) -> Result<(), Error> {
         if self.is_closed() {
-            return Err(WireError::Closed);
+            return Err(Error::Closed);
         }
         let n = 1 + envelope.len();
         if n > MAX_FRAME {
-            return Err(WireError::SizeExceeded {
+            return Err(Error::SizeExceeded {
                 got: n,
                 max: MAX_FRAME,
             });
         }
+        let mut w = self.w.lock().await;
+        match w.framing {
+            Framing::WebSocket { client_side } => {
+                let WriteState { half, buf, .. } = &mut *w;
+                if client_side {
+                    tokio_ws::write_client_bin(half, envelope, [0x5A, 0x41, 0x50, dir], buf)
+                        .await?;
+                } else {
+                    tokio_ws::write_server_bin(half, envelope).await?;
+                }
+                return Ok(());
+            }
+            Framing::Raw => {}
+        }
+
         let mut hdr = [0u8; 5];
         hdr[0..4].copy_from_slice(&(n as u32).to_le_bytes());
         hdr[4] = dir;
 
         // One writer at a time, so concurrent calls and inbound
         // answers never interleave on the wire.
-        let mut w = self.w.lock().await;
         if envelope.len() <= COALESCE_LIMIT {
             w.buf.clear();
             w.buf.extend_from_slice(&hdr);
             w.buf.extend_from_slice(envelope);
-            let WriteState { half, buf } = &mut *w;
+            let WriteState { half, buf, .. } = &mut *w;
             half.write_all(buf).await?;
         } else {
             write_all_vectored2(&mut w.half, &hdr, envelope).await?;
@@ -405,10 +484,51 @@ impl Conn {
         cap: &[u8],
         payload: &[u8],
         frame_len: usize,
-    ) -> Result<(), WireError> {
+    ) -> Result<(), Error> {
         if self.is_closed() {
-            return Err(WireError::Closed);
+            return Err(Error::Closed);
         }
+        if let Framing::WebSocket { client_side } = self.framing {
+            let prefix =
+                rpc::encode_request_prefix(method, promise_id, target, cap.len(), payload.len());
+            let total = prefix.len() + cap.len() + payload.len();
+            let mut w = self.w.lock().await;
+            let WriteState { half, buf, .. } = &mut *w;
+            if client_side {
+                let mask = [
+                    0x5A,
+                    0x41,
+                    (promise_id & 0xFF) as u8,
+                    ((promise_id >> 8) & 0xFF) as u8,
+                ];
+                let mut ws_hdr = [0u8; 10];
+                let hlen = ws::encode_header(0x80 | ws::OP_BIN, true, total, &mut ws_hdr);
+                buf.clear();
+                buf.reserve(hlen + 4 + total);
+                buf.extend_from_slice(&ws_hdr[..hlen]);
+                buf.extend_from_slice(&mask);
+                let start = buf.len();
+                buf.extend_from_slice(&prefix);
+                buf.extend_from_slice(cap);
+                buf.extend_from_slice(payload);
+                ws::apply_mask_in_place(&mut buf[start..], mask);
+                half.write_all(buf).await?;
+                half.flush().await?;
+            } else {
+                let mut ws_hdr = [0u8; 10];
+                let hlen = ws::encode_header(0x80 | ws::OP_BIN, false, total, &mut ws_hdr);
+                buf.clear();
+                buf.reserve(hlen + total);
+                buf.extend_from_slice(&ws_hdr[..hlen]);
+                buf.extend_from_slice(&prefix);
+                buf.extend_from_slice(cap);
+                buf.extend_from_slice(payload);
+                half.write_all(buf).await?;
+                half.flush().await?;
+            }
+            return Ok(());
+        }
+
         let mut hdr = [0u8; 5 + REQ_PREFIX_LEN];
         hdr[0..4].copy_from_slice(&(frame_len as u32).to_le_bytes());
         hdr[4] = DIR_REQUEST;
@@ -426,7 +546,7 @@ impl Conn {
             w.buf.extend_from_slice(&hdr);
             w.buf.extend_from_slice(cap);
             w.buf.extend_from_slice(payload);
-            let WriteState { half, buf } = &mut *w;
+            let WriteState { half, buf, .. } = &mut *w;
             half.write_all(buf).await?;
         } else {
             write_all_vectored3(&mut w.half, &hdr, cap, payload).await?;
@@ -505,7 +625,7 @@ pub enum NoDispatch {}
 
 #[async_trait::async_trait]
 impl Dispatch for NoDispatch {
-    async fn dispatch(&self, _envelope: &[u8]) -> Result<Vec<u8>, WireError> {
+    async fn dispatch(&self, _envelope: &[u8]) -> Result<Vec<u8>, Error> {
         match *self {}
     }
 }
@@ -621,6 +741,80 @@ async fn read_loop<D: Dispatch>(
     conn.close();
 }
 
+async fn read_loop_ws<D: Dispatch>(
+    conn: Arc<Conn>,
+    mut rd: BufReader<TransportRead>,
+    dispatch: Option<Arc<D>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut scratch = Vec::with_capacity(4096);
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+    let client_side = matches!(conn.framing, Framing::WebSocket { client_side: true });
+
+    loop {
+        if conn.is_closed() {
+            break;
+        }
+        let ev = tokio::select! {
+            e = tokio_ws::read_event_into(&mut rd, MAX_FRAME, &mut scratch) => e,
+            _ = shutdown.changed() => break,
+        };
+        match ev {
+            Ok(WsEvent::Binary) => {
+                let Ok(m) = Message::parse(&scratch) else {
+                    continue;
+                };
+                let pid = m.root().u32(4);
+                let waiter = if pid != 0 {
+                    conn.pending.lock().unwrap().remove(&pid)
+                } else {
+                    None
+                };
+                if let Some(tx) = waiter {
+                    if let Ok(resp) = rpc::parse_response(&scratch) {
+                        let _ = tx.send(resp);
+                    }
+                    continue;
+                }
+                let Some(d) = dispatch.clone() else {
+                    continue;
+                };
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let body = scratch.clone();
+                let conn = conn.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    serve(conn, d, body).await;
+                });
+            }
+            Ok(WsEvent::Ping) => {
+                let payload = scratch.clone();
+                let mut w = conn.w.lock().await;
+                let WriteState { half, buf, .. } = &mut *w;
+                let res = if client_side {
+                    tokio_ws::write_client_frame(
+                        half,
+                        0x80 | ws::OP_PONG,
+                        &payload,
+                        [0x5A, 0x41, 0x50, 0x32],
+                        buf,
+                    )
+                    .await
+                } else {
+                    tokio_ws::write_server_frame(half, 0x80 | ws::OP_PONG, &payload).await
+                };
+                if res.is_err() {
+                    break;
+                }
+            }
+            Ok(WsEvent::Closed) | Err(_) => break,
+        }
+    }
+    conn.close();
+}
+
 /// Dispatch one inbound request and write its answer. A dispatch error
 /// still produces a `STATUS_INTERNAL` answer, so the caller unblocks
 /// rather than waiting out its timeout.
@@ -644,12 +838,12 @@ async fn read_frame_into<R: AsyncRead + Unpin>(
     r: &mut BufReader<R>,
     scratch: &mut Vec<u8>,
     want_requests: bool,
-) -> Result<(u8, Option<Vec<u8>>), WireError> {
+) -> Result<(u8, Option<Vec<u8>>), Error> {
     let mut hdr = [0u8; 5];
     r.read_exact(&mut hdr).await?;
     let n = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
     if n < 1 || n > MAX_FRAME {
-        return Err(WireError::SizeExceeded {
+        return Err(Error::SizeExceeded {
             got: n,
             max: MAX_FRAME,
         });
@@ -685,7 +879,7 @@ impl Server {
     /// dispatcher `handler` builds for it. A path is a Unix socket (a
     /// stale socket file from a crashed predecessor is cleared first);
     /// anything else is `host:port`.
-    pub async fn listen<D, F>(addr: &str, handler: F) -> Result<Server, WireError>
+    pub async fn listen<D, F>(addr: &str, handler: F) -> Result<Server, Error>
     where
         D: Dispatch,
         F: Fn(Arc<Conn>) -> D + Send + Sync + 'static,
@@ -693,7 +887,39 @@ impl Server {
         let handler = Arc::new(handler);
         let (shutdown, mut rx) = tokio::sync::watch::channel(false);
 
-        let bound = if is_path(addr) {
+        let bound = if let Some(sock_path) = addr.strip_prefix("ws+unix://") {
+            remove_stale_socket(sock_path)?;
+            let ln = UnixListener::bind(sock_path)?;
+            let bound = format!("ws+unix://{sock_path}");
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        a = ln.accept() => match a {
+                            Ok((s, _)) => accept_ws(TransportStream::Unix(s), &handler),
+                            Err(_) => break,
+                        },
+                        _ = rx.changed() => break,
+                    }
+                }
+            });
+            bound
+        } else if let Some(rest) = addr.strip_prefix("ws://") {
+            let host_port = rest.split('/').next().unwrap_or(rest);
+            let ln = TcpListener::bind(host_port).await?;
+            let bound = format!("ws://{}", ln.local_addr()?);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        a = ln.accept() => match a {
+                            Ok((s, _)) => accept_ws(TransportStream::Tcp(s), &handler),
+                            Err(_) => break,
+                        },
+                        _ = rx.changed() => break,
+                    }
+                }
+            });
+            bound
+        } else if is_path(addr) {
             remove_stale_socket(addr)?;
             let ln = UnixListener::bind(addr)?;
             let bound = addr.to_string();
@@ -760,9 +986,28 @@ where
     D: Dispatch,
     F: Fn(Arc<Conn>) -> D + Send + Sync + 'static,
 {
-    let (conn, rd, rx) = Conn::split(stream);
+    let (conn, rd, rx) = Conn::split(stream, Framing::Raw, Session::new_server());
     let dispatch = Arc::new(handler(conn.clone()));
     tokio::spawn(read_loop(conn, rd, Some(dispatch), rx));
+}
+
+fn accept_ws<D, F>(stream: TransportStream, handler: &Arc<F>)
+where
+    D: Dispatch,
+    F: Fn(Arc<Conn>) -> D + Send + Sync + 'static,
+{
+    let handler = Arc::clone(handler);
+    tokio::spawn(async move {
+        let (rd, mut wh) = stream.into_split();
+        let mut reader = BufReader::with_capacity(READ_BUF_CAP, rd);
+        if tokio_ws::accept(&mut reader, &mut wh).await.is_err() {
+            return;
+        }
+        let framing = Framing::WebSocket { client_side: false };
+        let (conn, rx) = Conn::from_parts(wh, framing, Session::new_server());
+        let dispatch = Arc::new(handler(conn.clone()));
+        read_loop_ws(conn, reader, Some(dispatch), rx).await;
+    });
 }
 
 /// A filesystem path is a Unix socket; anything else is `host:port`.
@@ -775,7 +1020,7 @@ fn is_path(addr: &str) -> bool {
 /// Remove `path` only if it exists AND is a socket, so a crashed
 /// predecessor's inode cannot block the bind — and a misconfigured
 /// address can never delete a real file.
-fn remove_stale_socket(path: &str) -> Result<(), WireError> {
+fn remove_stale_socket(path: &str) -> Result<(), Error> {
     use std::os::unix::fs::FileTypeExt;
     if let Ok(md) = std::fs::metadata(path) {
         if md.file_type().is_socket() {
@@ -790,7 +1035,7 @@ mod tests {
     use super::*;
     use crate::rpc::{build_request, build_response, parse_request, STATUS_OK};
 
-    fn echo_upper(env: &[u8]) -> Result<Vec<u8>, WireError> {
+    fn echo_upper(env: &[u8]) -> Result<Vec<u8>, Error> {
         let c = parse_request(env)?;
         let body = String::from_utf8_lossy(&c.payload).to_uppercase();
         Ok(build_response(STATUS_OK, c.promise_id, body.as_bytes()))
@@ -913,13 +1158,13 @@ mod tests {
         assert!(conn.is_closed());
         assert!(matches!(
             conn.invoke(1, &[], b"x").await,
-            Err(WireError::Closed)
+            Err(Error::Closed)
         ));
     }
 
     #[tokio::test]
     async fn large_vectored_payload_roundtrip() {
-        fn echo_raw(env: &[u8]) -> Result<Vec<u8>, WireError> {
+        fn echo_raw(env: &[u8]) -> Result<Vec<u8>, Error> {
             let c = rpc::parse_request_ref(env)?;
             Ok(build_response(STATUS_OK, c.promise_id, c.payload))
         }
@@ -936,5 +1181,62 @@ mod tests {
         let r2 = conn.call(&env).await.unwrap();
         assert_eq!(r2.status, STATUS_OK);
         assert_eq!(r2.body, payload);
+    }
+
+    #[tokio::test]
+    async fn websocket_tcp_and_unix_support_pipelining_and_server_push() {
+        let (push_tx, push_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let push_tx = Arc::new(Mutex::new(Some(push_tx)));
+
+        let srv = Server::listen("ws://127.0.0.1:0", |conn: Arc<Conn>| {
+            tokio::spawn(async move {
+                let _ = conn.invoke(99, &[], b"ws-server-push").await;
+            });
+            rpc::Pipeliner::new(echo_upper)
+        })
+        .await
+        .unwrap();
+
+        let sink = push_tx.clone();
+        let client = Conn::connect_serve(
+            srv.addr(),
+            Some(move |env: &[u8]| {
+                let c = parse_request(env)?;
+                if let Some(tx) = sink.lock().unwrap().take() {
+                    let _ = tx.send(c.payload.clone());
+                }
+                Ok(build_response(STATUS_OK, c.promise_id, b"ack"))
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Pipelined call over ws://
+        let a = client.session().next();
+        let b = client.session().next();
+        let origin = build_request(&client.session().origin(a, 1, &[], b"ws-pipe"));
+        let dep = build_request(&client.session().pipeline(b, a, 1, &[], &[]));
+        let (ra, rb) = tokio::join!(client.call(&origin), client.call(&dep));
+        assert_eq!(ra.unwrap().body, b"WS-PIPE");
+        assert_eq!(rb.unwrap().body, b"WS-PIPE");
+
+        let pushed = tokio::time::timeout(std::time::Duration::from_secs(5), push_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pushed, b"ws-server-push");
+        srv.close();
+
+        // ws+unix://
+        let dir = std::env::temp_dir().join(format!("zap-ws-uds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("zap.ws.sock");
+        let url = format!("ws+unix://{}", sock.display());
+        let usrv = Server::listen(&url, |_| echo_upper).await.unwrap();
+        let uconn = Conn::connect(usrv.addr()).await.unwrap();
+        let ur = uconn.invoke(1, b"cap", b"ws-unix").await.unwrap();
+        assert_eq!(ur.body, b"WS-UNIX");
+        usrv.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

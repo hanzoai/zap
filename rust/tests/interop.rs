@@ -1,7 +1,7 @@
 //! Live cross-language round trip: this Rust CLIENT against the real
 //! Go SERVER (`github.com/zap-proto/go@v1.8.2`), over a real socket.
 //!
-//! `tests/crosswire.rs` pins Go's bytes; this pins Go's BEHAVIOUR — the
+//! `tests/conformance.rs` pins Go's bytes; this pins Go's BEHAVIOUR — the
 //! framing, the direction tag, the PromiseID correlation and the
 //! connection lifecycle, none of which a byte fixture can prove. The
 //! peer is `../interop/main.go`, built and launched by this test.
@@ -13,8 +13,8 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
-use zapwire::rpc::{STATUS_NOT_FOUND, STATUS_OK};
-use zapwire::transport::Conn;
+use zap::rpc::{STATUS_NOT_FOUND, STATUS_OK};
+use zap::transport::Conn;
 
 /// The repo root — `rust/`'s parent, where `interop/` and `go.mod` live.
 fn repo_root() -> PathBuf {
@@ -25,13 +25,14 @@ fn repo_root() -> PathBuf {
 }
 
 fn have_go() -> bool {
-    Command::new("go")
-        .arg("version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    repo_root().join("go.mod").is_file()
+        && Command::new("go")
+            .arg("version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
 }
 
 /// Build the Go peer, then run it on `addr`. Returns the child and

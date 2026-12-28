@@ -1,4 +1,4 @@
-//! Allocation, latency, and throughput harness for `zapwire`.
+//! Allocation, latency, and throughput harness for `zap`.
 //!
 //! Measures exact ns/op, B/op, allocs/op, and throughput across every
 //! ZAP layer: codec Builder/Reader, RPC envelopes, Pipeliner, schema
@@ -9,11 +9,11 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use zapwire::codec::{Builder, Message};
-use zapwire::rpc::{self, Call, Dispatch, Pipeliner, STATUS_OK};
-use zapwire::schema::{keys_snapshot, keys_subscribe};
-use zapwire::transport::{Conn, Server};
-use zapwire::WireError;
+use zap::codec::{Builder, Message};
+use zap::rpc::{self, Call, Dispatch, Pipeliner, STATUS_OK};
+use zap::schema::{keys_snapshot, keys_subscribe};
+use zap::transport::{Conn, Server};
+use zap::Error;
 
 struct CountingAlloc;
 
@@ -109,13 +109,13 @@ fn bench_sync<F: FnMut()>(name: &'static str, iters: u64, payload_bytes: usize, 
     .print();
 }
 
-fn echo_fast(env: &[u8]) -> Result<Vec<u8>, WireError> {
+fn echo_fast(env: &[u8]) -> Result<Vec<u8>, Error> {
     let c = rpc::parse_request(env)?;
     Ok(rpc::build_response(STATUS_OK, c.promise_id, &c.payload))
 }
 
 fn main() {
-    println!("=== zapwire allocation & latency benchmark ===");
+    println!("=== zap allocation & latency benchmark ===");
 
     let payload_64 = vec![0xABu8; 64];
     let payload_4k = vec![0xCDu8; 4096];

@@ -1,37 +1,29 @@
 //! ZAP — the Zero-copy Application Protocol, in Rust.
 //!
-//! A hand-rolled little-endian binary format used for service-to-service
-//! communication across the Hanzo / Lux stacks. The on-wire bytes match
+//! A little-endian binary format used for service-to-service
+//! communication across the Hanzo / Lux stacks. Byte-identical with
 //! the Go reference (`github.com/zap-proto/go`) and the TypeScript
-//! reference (`@zap-proto/zap`); a message produced by any one
-//! implementation is readable by the other two, and `tests/crosswire.rs`
-//! pins Go's actual output as the assertion.
+//! reference (`@zap-proto/zap`); `tests/conformance.rs` pins Go's
+//! verbatim output as the assertion.
 //!
-//! The crate is published as `zap-proto` and imported as `zap` — the
-//! same split the Go module has (`github.com/zap-proto/go`, package
-//! `zap`).
+//! ## Layers
 //!
-//! ## The four layers
-//!
-//! | module | what it owns |
+//! | module | responsibility |
 //! |---|---|
-//! | [`wire`] | the 16-byte message header and self-delimiting message I/O |
-//! | [`codec`] | the data segment — offset-driven readers and a builder |
+//! | [`frame`] | the 16-byte message header and self-delimiting message I/O |
+//! | [`codec`] | the data segment — zero-copy readers and builder |
 //! | [`rpc`] | the call envelope (method / promise / capability) and promise pipelining |
+//! | [`ws`] | zero-dep RFC 6455 Binary WebSocket (`OP_BIN = 0x2`) framing |
 //! | [`transport`] | connections: [`transport::Conn::connect`], [`transport::Server::listen`] |
 //!
-//! Each layer is complete on its own: a message needs no envelope, an
-//! envelope needs no connection, and a connection adds only the
-//! direction tag a socket requires.
-//!
-//! ## One round trip, end to end
+//! ## Example
 //!
 //! ```no_run
-//! use zapwire::rpc::{build_response, parse_request, STATUS_OK};
-//! use zapwire::transport::{Conn, Server};
+//! use zap::rpc::{build_response, parse_request, STATUS_OK};
+//! use zap::transport::{Conn, Server};
 //!
-//! # async fn demo() -> Result<(), zapwire::WireError> {
-//! let srv = Server::listen("/run/hanzo/app.sock", |_| {
+//! # async fn demo() -> Result<(), zap::Error> {
+//! let srv = Server::listen("ws+unix:///run/hanzo/app.sock", |_| {
 //!     |env: &[u8]| {
 //!         let call = parse_request(env)?;
 //!         Ok(build_response(STATUS_OK, call.promise_id, &call.payload))
@@ -44,29 +36,22 @@
 //! assert_eq!(answer.body, b"ping");
 //! # Ok(()) }
 //! ```
-//!
-//! ## Confidentiality
-//!
-//! ZAP frames are PLAINTEXT and carry no session crypto. A Unix socket
-//! is confined to one host and its permissions — that is the supported
-//! deployment. A remote hop must stay on HTTPS until the crypto work
-//! lands; see `README.md` § Session crypto.
 
 pub mod codec;
+pub mod frame;
 pub mod msg;
 pub mod rpc;
 pub mod schema;
+#[cfg(feature = "async")]
 pub mod transport;
-pub mod wire;
+pub mod ws;
 
 pub use codec::{Builder, List, Message, Object};
-pub use wire::{read_frame, write_frame};
-pub use wire::{Flags, Header, WireError, HEADER_SIZE, MAGIC, MAX_SIZE, VERSION, VERSION2};
+pub use frame::{read_frame, write_frame};
+pub use frame::{Error, Flags, Header, HEADER_SIZE, MAGIC, MAX_SIZE, VERSION, VERSION2};
 
-/// Generated bindings — `init`, `push`, `keys_snapshot`, etc. Each
-/// produced by zapc (../zapc-rs) at build time from `schema/zap.zap`.
-/// Re-exported so callers can `use zapwire::proto::keys_snapshot;` without
-/// poking at the include path.
+/// Generated bindings produced by `zapc` (`../zapc-rs`) at build time
+/// from `schema/zap.zap`.
 pub mod proto {
     pub use super::schema::*;
 }

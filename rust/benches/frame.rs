@@ -1,10 +1,7 @@
-//! ZAP wire benchmarks — encode + decode of representative messages.
-//!
-//! Compared against a JSON baseline to quantify the binary win. Runs
-//! on a single core; multiply by core count for a server estimate.
+//! ZAP frame benchmarks — encode + decode of representative messages.
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
-use zapwire::schema::{keys_snapshot, keys_subscribe};
+use zap::schema::{keys_snapshot, keys_subscribe};
 
 fn bench_keys_subscribe_encode(c: &mut Criterion) {
     let mut g = c.benchmark_group("encode/keys_subscribe");
@@ -49,9 +46,6 @@ fn bench_keys_subscribe_decode(c: &mut Criterion) {
         })
     });
     g.bench_function("json_naive_scan", |b| {
-        // Apples-to-apples: a hand-rolled minimal JSON-ish scan that's
-        // still allocating a String for the payload. Real JSON parsers
-        // (serde) are slower; we're being generous to the baseline.
         b.iter(|| {
             let s = std::str::from_utf8(black_box(json)).unwrap();
             let app_start = s.find("\"application\":\"").unwrap() + 15;

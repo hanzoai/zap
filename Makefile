@@ -9,13 +9,14 @@
 # fails with "multiple input filenames provided" on this workspace's
 # build-dependency. Add it back once that is fixed.
 test:
-	cd rust && cargo fmt --all -- --check
-	cd rust && cargo test --all-targets
-	cd rust && cargo test --doc
-	go vet ./...
+	cargo fmt --all -- --check
+	cargo check -p zap --no-default-features
+	cargo test --all-targets
+	cargo test --doc
+	[ ! -f go.mod ] || go vet ./...
 
 fmt:
-	cd rust && cargo fmt --all
+	cargo fmt --all
 
 tidy:
 	go mod tidy

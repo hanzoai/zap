@@ -743,22 +743,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "zap"
+version = "1.1.0"
+dependencies = [
+ "async-trait",
+ "criterion",
+ "tokio",
+ "zapc",
+]
+
+[[package]]
 name = "zapc"
 version = "1.0.0"
 dependencies = [
  "anyhow",
  "thiserror",
-]
-
-[[package]]
-name = "zapwire"
-version = "1.0.0"
-dependencies = [
- "async-trait",
- "criterion",
- "thiserror",
- "tokio",
- "zapc",
 ]
 
 [[package]]
