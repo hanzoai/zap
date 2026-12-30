@@ -54,7 +54,9 @@ use std::task::{Context, Poll};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
-use tokio::net::{tcp, unix, TcpListener, TcpStream, UnixListener, UnixStream};
+#[cfg(unix)]
+use tokio::net::{unix, UnixListener, UnixStream};
+use tokio::net::{tcp, TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 /// A request carries a Call envelope and expects a correlated answer.
@@ -115,11 +117,13 @@ type PendingMap = HashMap<u32, oneshot::Sender<Response>, BuildHasherDefault<U32
 /// virtual dispatch on every syscall.
 enum TransportStream {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
 enum TransportRead {
     Tcp(tcp::OwnedReadHalf),
+    #[cfg(unix)]
     Unix(unix::OwnedReadHalf),
     #[cfg(feature = "tls")]
     Tls(tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>),
@@ -127,6 +131,7 @@ enum TransportRead {
 
 enum TransportWrite {
     Tcp(tcp::OwnedWriteHalf),
+    #[cfg(unix)]
     Unix(unix::OwnedWriteHalf),
     #[cfg(feature = "tls")]
     Tls(tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>),
@@ -140,6 +145,7 @@ impl TransportStream {
                 let (r, w) = s.into_split();
                 (TransportRead::Tcp(r), TransportWrite::Tcp(w))
             }
+            #[cfg(unix)]
             TransportStream::Unix(s) => {
                 let (r, w) = s.into_split();
                 (TransportRead::Unix(r), TransportWrite::Unix(w))
@@ -157,6 +163,7 @@ impl AsyncRead for TransportRead {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             TransportRead::Tcp(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(unix)]
             TransportRead::Unix(r) => Pin::new(r).poll_read(cx, buf),
             #[cfg(feature = "tls")]
             TransportRead::Tls(r) => Pin::new(r).poll_read(cx, buf),
@@ -173,6 +180,7 @@ impl AsyncWrite for TransportWrite {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             TransportWrite::Tcp(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(unix)]
             TransportWrite::Unix(w) => Pin::new(w).poll_write(cx, buf),
             #[cfg(feature = "tls")]
             TransportWrite::Tls(w) => Pin::new(w).poll_write(cx, buf),
@@ -187,6 +195,7 @@ impl AsyncWrite for TransportWrite {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             TransportWrite::Tcp(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
             TransportWrite::Unix(w) => Pin::new(w).poll_write_vectored(cx, bufs),
             #[cfg(feature = "tls")]
             TransportWrite::Tls(w) => Pin::new(w).poll_write_vectored(cx, bufs),
@@ -197,6 +206,7 @@ impl AsyncWrite for TransportWrite {
     fn is_write_vectored(&self) -> bool {
         match self {
             TransportWrite::Tcp(w) => w.is_write_vectored(),
+            #[cfg(unix)]
             TransportWrite::Unix(w) => w.is_write_vectored(),
             #[cfg(feature = "tls")]
             TransportWrite::Tls(w) => w.is_write_vectored(),
@@ -207,6 +217,7 @@ impl AsyncWrite for TransportWrite {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             TransportWrite::Tcp(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(unix)]
             TransportWrite::Unix(w) => Pin::new(w).poll_flush(cx),
             #[cfg(feature = "tls")]
             TransportWrite::Tls(w) => Pin::new(w).poll_flush(cx),
@@ -217,6 +228,7 @@ impl AsyncWrite for TransportWrite {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             TransportWrite::Tcp(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(unix)]
             TransportWrite::Unix(w) => Pin::new(w).poll_shutdown(cx),
             #[cfg(feature = "tls")]
             TransportWrite::Tls(w) => Pin::new(w).poll_shutdown(cx),
@@ -300,27 +312,37 @@ impl Conn {
         }
 
         if let Some(rest) = trimmed.strip_prefix("ws+unix://") {
-            let s = UnixStream::connect(rest).await?;
-            let (rh, mut wh) = s.into_split();
-            let mut reader = BufReader::with_capacity(READ_BUF_CAP, TransportRead::Unix(rh));
-            tokio_ws::connect_handshake_with_headers(
-                &mut reader,
-                &mut wh,
-                "localhost",
-                "/v1/ws",
-                headers,
-                *b"hanzo-zap-unix!!",
-            )
-            .await?;
-            let framing = Framing::WebSocket { client_side: true };
-            let (conn, rx) = Conn::from_parts(TransportWrite::Unix(wh), framing, Session::new());
-            tokio::spawn(read_loop_ws(
-                conn.clone(),
-                reader,
-                dispatch.map(Arc::new),
-                rx,
-            ));
-            return Ok(conn);
+            #[cfg(unix)]
+            {
+                let s = UnixStream::connect(rest).await?;
+                let (rh, mut wh) = s.into_split();
+                let mut reader = BufReader::with_capacity(READ_BUF_CAP, TransportRead::Unix(rh));
+                tokio_ws::connect_handshake_with_headers(
+                    &mut reader,
+                    &mut wh,
+                    "localhost",
+                    "/v1/ws",
+                    headers,
+                    *b"hanzo-zap-unix!!",
+                )
+                .await?;
+                let framing = Framing::WebSocket { client_side: true };
+                let (conn, rx) = Conn::from_parts(TransportWrite::Unix(wh), framing, Session::new());
+                tokio::spawn(read_loop_ws(
+                    conn.clone(),
+                    reader,
+                    dispatch.map(Arc::new),
+                    rx,
+                ));
+                return Ok(conn);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = rest;
+                return Err(Error::InvalidAddress(
+                    "ws+unix:// is only supported on Unix platforms".into(),
+                ));
+            }
         }
 
         if lower.starts_with("zap+pq://") || lower.starts_with("wss://") {
@@ -362,7 +384,16 @@ impl Conn {
         }
 
         let stream = if is_path(trimmed) {
-            TransportStream::Unix(UnixStream::connect(trimmed).await?)
+            #[cfg(unix)]
+            {
+                TransportStream::Unix(UnixStream::connect(trimmed).await?)
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(Error::InvalidAddress(
+                    "Unix domain sockets are only supported on Unix platforms".into(),
+                ));
+            }
         } else {
             TransportStream::Tcp(TcpStream::connect(trimmed).await?)
         };
@@ -942,21 +973,31 @@ impl Server {
         let (shutdown, mut rx) = tokio::sync::watch::channel(false);
 
         let bound = if let Some(sock_path) = addr.strip_prefix("ws+unix://") {
-            remove_stale_socket(sock_path)?;
-            let ln = UnixListener::bind(sock_path)?;
-            let bound = format!("ws+unix://{sock_path}");
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        a = ln.accept() => match a {
-                            Ok((s, _)) => accept_ws(TransportStream::Unix(s), &handler),
-                            Err(_) => break,
-                        },
-                        _ = rx.changed() => break,
+            #[cfg(unix)]
+            {
+                remove_stale_socket(sock_path)?;
+                let ln = UnixListener::bind(sock_path)?;
+                let bound = format!("ws+unix://{sock_path}");
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            a = ln.accept() => match a {
+                                Ok((s, _)) => accept_ws(TransportStream::Unix(s), &handler),
+                                Err(_) => break,
+                            },
+                            _ = rx.changed() => break,
+                        }
                     }
-                }
-            });
-            bound
+                });
+                bound
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (sock_path, &mut rx);
+                return Err(Error::InvalidAddress(
+                    "ws+unix:// is only supported on Unix platforms".into(),
+                ));
+            }
         } else if let Some(rest) = addr.strip_prefix("ws://") {
             let host_port = rest.split('/').next().unwrap_or(rest);
             let ln = TcpListener::bind(host_port).await?;
@@ -974,21 +1015,31 @@ impl Server {
             });
             bound
         } else if is_path(addr) {
-            remove_stale_socket(addr)?;
-            let ln = UnixListener::bind(addr)?;
-            let bound = addr.to_string();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        a = ln.accept() => match a {
-                            Ok((s, _)) => accept(TransportStream::Unix(s), &handler),
-                            Err(_) => break,
-                        },
-                        _ = rx.changed() => break,
+            #[cfg(unix)]
+            {
+                remove_stale_socket(addr)?;
+                let ln = UnixListener::bind(addr)?;
+                let bound = addr.to_string();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            a = ln.accept() => match a {
+                                Ok((s, _)) => accept(TransportStream::Unix(s), &handler),
+                                Err(_) => break,
+                            },
+                            _ = rx.changed() => break,
+                        }
                     }
-                }
-            });
-            bound
+                });
+                bound
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = &mut rx;
+                return Err(Error::InvalidAddress(
+                    "Unix domain sockets are only supported on Unix platforms".into(),
+                ));
+            }
         } else {
             let ln = TcpListener::bind(addr).await?;
             let bound = ln.local_addr()?.to_string();
@@ -1410,6 +1461,7 @@ fn is_path(addr: &str) -> bool {
 /// Remove `path` only if it exists AND is a socket, so a crashed
 /// predecessor's inode cannot block the bind — and a misconfigured
 /// address can never delete a real file.
+#[cfg(unix)]
 fn remove_stale_socket(path: &str) -> Result<(), Error> {
     use std::os::unix::fs::FileTypeExt;
     if let Ok(md) = std::fs::metadata(path) {
@@ -1442,6 +1494,7 @@ mod tests {
         assert_eq!(r.promise_id, 1);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn round_trip_over_unix_socket() {
         let dir = std::env::temp_dir().join(format!("zap-uds-{}", std::process::id()));
@@ -1618,16 +1671,19 @@ mod tests {
         srv.close();
 
         // ws+unix://
-        let dir = std::env::temp_dir().join(format!("zap-ws-uds-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("zap.ws.sock");
-        let url = format!("ws+unix://{}", sock.display());
-        let usrv = Server::listen(&url, |_| echo_upper).await.unwrap();
-        let uconn = Conn::connect(usrv.addr()).await.unwrap();
-        let ur = uconn.invoke(1, b"cap", b"ws-unix").await.unwrap();
-        assert_eq!(ur.body, b"WS-UNIX");
-        usrv.close();
-        let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("zap-ws-uds-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let sock = dir.join("zap.ws.sock");
+            let url = format!("ws+unix://{}", sock.display());
+            let usrv = Server::listen(&url, |_| echo_upper).await.unwrap();
+            let uconn = Conn::connect(usrv.addr()).await.unwrap();
+            let ur = uconn.invoke(1, b"cap", b"ws-unix").await.unwrap();
+            assert_eq!(ur.body, b"WS-UNIX");
+            usrv.close();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]
