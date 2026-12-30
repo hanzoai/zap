@@ -2,6 +2,8 @@
 
 [![Open in Hanzo](https://hanzo.app/badges/open-in-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/zap&ref=main&action=open) [![Edit with Hanzo](https://hanzo.app/badges/edit-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/zap&ref=main&action=edit) [![Deploy with Hanzo](https://hanzo.app/badges/deploy-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/zap&ref=main&action=deploy)
 
+**[Website](https://hanzo.ai/zap)** · **[Documentation](https://docs.hanzo.ai/docs/zap)** · **[Hanzo Platform](https://platform.hanzo.ai)**
+
 Canonical Rust runtime for ZAP, the zero-copy binary RPC protocol across the Hanzo and Lux stacks. Byte-identical with `github.com/zap-proto/go` and `@zap-proto/zap`.
 
 ```toml
@@ -9,7 +11,7 @@ Canonical Rust runtime for ZAP, the zero-copy binary RPC protocol across the Han
 zap = { git = "https://factory.hanzo.ai/hanzoai/zap.git" }
 ```
 
-Zero runtime dependencies when `default-features = false` (`frame`, `codec`, `rpc`, `ws` sync); `default = ["async"]` adds `tokio` Binary WebSocket, Unix, and TCP `transport`.
+Zero runtime dependencies when `default-features = false` (`frame`, `codec`, `rpc`, `ws` sync); `default = ["async", "tls"]` adds `tokio` Binary WebSocket, Unix, TCP, and pure-Rust FIPS 203 `MLKEM1024` TLS 1.3 `transport`.
 
 ```rust
 use zap::rpc::{build_response, parse_request, STATUS_OK};
@@ -34,7 +36,7 @@ let answer = conn.invoke(1, &[], b"ping").await?; // -> b"ping"
 | `codec` | 8-byte aligned zero-copy segment readers (`Message`, `Object`, `List`) and `Builder` |
 | `rpc` | router envelope (`Call`, `Response`), `Session`, and `Pipeliner` promise pipelining |
 | `ws` | zero-dep RFC 6455 Binary WebSocket (`OP_BIN = 0x2`, sync + `tokio_ws` async) |
-| `transport` | symmetric `Conn::connect` and `Server::listen` (`ws://`, `ws+unix://`, `/path.sock`, `host:port`) |
+| `transport` | symmetric `Conn::connect` and `Server::listen` (`zap+pq://`, `wss://`, `ws+unix://`, `zap+unix://`, `/path.sock`, `host:port`) |
 
 ## Message Header (16 bytes)
 
@@ -46,11 +48,12 @@ RootOffset  4   u32 LE   offset to root within the data segment
 Size        4   u32 LE   total message size, header included
 ```
 
-## Transports
+## Pure-PQ ZAP & `.zt` Fabric
 
-- **Binary WebSocket (`ws://host:port/v1/zap`, `ws+unix:///run/hanzo/app.sock`)**: one RFC 6455 `OP_BIN = 0x2` frame carries one `ZAP\0` v2 envelope. Text frames (`OP_TEXT`) are rejected fail-closed.
-- **Direct stream (`/run/hanzo/app.sock`, `127.0.0.1:9999`)**: `[u32 LE len][1B dir][envelope]`, matching `github.com/zap-proto/go/transport`.
-- **Remote security**: remote hops ride Pure-PQ TLS 1.3 (`MLKEM1024` + `ML-DSA-65`) or Hanzo ZT overlay fabric.
+- **Strict Pure-PQ TLS 1.3 (`zap+pq://host[:port][/path]`)**: Enforces pure-Rust FIPS 203 `MLKEM1024` (`NamedGroup::MLKEM1024`, `0x0202`) key exchange and FIPS 204 `ML-DSA-65` mTLS anchored to the native Hanzo Root CA (`/etc/hanzo/pki/ca.crt`). Classical TLS 1.3 handshakes and plaintext `zap://` remote dials are rejected fail-closed.
+- **Binary WebSocket (`wss://host:port/v1/zap`, `ws+unix:///run/hanzo/app.sock`)**: One RFC 6455 `OP_BIN = 0x2` frame carries one `ZAP\0` v2 envelope (`wss://` negotiates `MLKEM1024`; `OP_TEXT` frames are rejected fail-closed).
+- **Local & MicroVM Streams (`zap+unix://`, `zap+vsock://`)**: Direct host-private Unix domain sockets (`zap+unix:///run/hanzo/app.sock`) and microVM guest `zap+vsock://` channels use `[u32 LE len][1B dir][envelope]` framing byte-identical with `github.com/zap-proto/go/transport`.
+- **`.zt` Internal Service Identity (`*.zt`)**: Canonical zero-copy RPC transport for dark `.zt` services across the Hanzo ZT overlay (`api.hanzo.zt`, `kv.zt:9653`, `s3.zt:18901`, `pubsub.zt:9182`, `base.zt:9999`, `vm.zt`).
 
 ## Verification
 
@@ -58,6 +61,16 @@ Size        4   u32 LE   total message size, header included
 make test
 ```
 
+## Documentation & Platform
+
+- **Product**: [hanzo.ai/zap](https://hanzo.ai/zap)
+- **Docs**: [docs.hanzo.ai/docs/zap](https://docs.hanzo.ai/docs/zap)
+- **Console**: [platform.hanzo.ai](https://platform.hanzo.ai)
+
 ## License
 
-MIT.
+MIT. See [LICENSE](LICENSE).
+
+---
+
+Hanzo AI, Inc. · San Francisco, CA · https://hanzo.ai
