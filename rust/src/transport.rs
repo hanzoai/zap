@@ -121,11 +121,15 @@ enum TransportStream {
 enum TransportRead {
     Tcp(tcp::OwnedReadHalf),
     Unix(unix::OwnedReadHalf),
+    #[cfg(feature = "tls")]
+    Tls(tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 enum TransportWrite {
     Tcp(tcp::OwnedWriteHalf),
     Unix(unix::OwnedWriteHalf),
+    #[cfg(feature = "tls")]
+    Tls(tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 impl TransportStream {
@@ -154,6 +158,8 @@ impl AsyncRead for TransportRead {
         match self.get_mut() {
             TransportRead::Tcp(r) => Pin::new(r).poll_read(cx, buf),
             TransportRead::Unix(r) => Pin::new(r).poll_read(cx, buf),
+            #[cfg(feature = "tls")]
+            TransportRead::Tls(r) => Pin::new(r).poll_read(cx, buf),
         }
     }
 }
@@ -168,6 +174,8 @@ impl AsyncWrite for TransportWrite {
         match self.get_mut() {
             TransportWrite::Tcp(w) => Pin::new(w).poll_write(cx, buf),
             TransportWrite::Unix(w) => Pin::new(w).poll_write(cx, buf),
+            #[cfg(feature = "tls")]
+            TransportWrite::Tls(w) => Pin::new(w).poll_write(cx, buf),
         }
     }
 
@@ -180,6 +188,8 @@ impl AsyncWrite for TransportWrite {
         match self.get_mut() {
             TransportWrite::Tcp(w) => Pin::new(w).poll_write_vectored(cx, bufs),
             TransportWrite::Unix(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+            #[cfg(feature = "tls")]
+            TransportWrite::Tls(w) => Pin::new(w).poll_write_vectored(cx, bufs),
         }
     }
 
@@ -188,6 +198,8 @@ impl AsyncWrite for TransportWrite {
         match self {
             TransportWrite::Tcp(w) => w.is_write_vectored(),
             TransportWrite::Unix(w) => w.is_write_vectored(),
+            #[cfg(feature = "tls")]
+            TransportWrite::Tls(w) => w.is_write_vectored(),
         }
     }
 
@@ -196,6 +208,8 @@ impl AsyncWrite for TransportWrite {
         match self.get_mut() {
             TransportWrite::Tcp(w) => Pin::new(w).poll_flush(cx),
             TransportWrite::Unix(w) => Pin::new(w).poll_flush(cx),
+            #[cfg(feature = "tls")]
+            TransportWrite::Tls(w) => Pin::new(w).poll_flush(cx),
         }
     }
 
@@ -204,6 +218,8 @@ impl AsyncWrite for TransportWrite {
         match self.get_mut() {
             TransportWrite::Tcp(w) => Pin::new(w).poll_shutdown(cx),
             TransportWrite::Unix(w) => Pin::new(w).poll_shutdown(cx),
+            #[cfg(feature = "tls")]
+            TransportWrite::Tls(w) => Pin::new(w).poll_shutdown(cx),
         }
     }
 }
@@ -241,31 +257,58 @@ pub struct Conn {
 impl Conn {
     /// Dial `addr` and return a call-only connection.
     ///
-    /// A path (`/run/hanzo/app.sock`) is a Unix socket; anything else
-    /// is `host:port`.
+    /// Supported addresses:
+    /// - `zap+pq://host[:port][/path]` or `wss://host[:port][/path]` -> TLS 1.3 Binary WebSocket
+    /// - `ws://host[:port][/path]` -> TCP Binary WebSocket
+    /// - `ws+unix:///run/hanzo/app.sock` -> Unix Binary WebSocket
+    /// - `/run/hanzo/app.sock` -> Unix ZAP stream
+    /// - `host:port` -> TCP ZAP stream
+    /// Plaintext `zap://` is refused fail-closed.
     pub async fn connect(addr: &str) -> Result<Arc<Conn>, Error> {
-        Self::connect_serve(addr, None::<NoDispatch>).await
+        Self::connect_serve_with_headers(addr, &[], None::<NoDispatch>).await
+    }
+
+    /// Dial `addr` with custom WebSocket upgrade headers (e.g. `Authorization`, `X-Org-Id`).
+    pub async fn connect_with_headers(
+        addr: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<Arc<Conn>, Error> {
+        Self::connect_serve_with_headers(addr, headers, None::<NoDispatch>).await
     }
 
     /// [`Conn::connect`] plus an inbound [`Dispatch`], for a peer that
     /// both calls and serves over one socket.
-    ///
-    /// This is the client half of SERVER PUSH: the server calls back
-    /// over the same connection and this dispatcher answers, so a
-    /// subscription notice needs no second wire and no second protocol.
     pub async fn connect_serve<D: Dispatch>(
         addr: &str,
         dispatch: Option<D>,
     ) -> Result<Arc<Conn>, Error> {
-        if let Some(rest) = addr.strip_prefix("ws+unix://") {
+        Self::connect_serve_with_headers(addr, &[], dispatch).await
+    }
+
+    /// [`Conn::connect_serve`] with optional WebSocket upgrade headers.
+    pub async fn connect_serve_with_headers<D: Dispatch>(
+        addr: &str,
+        headers: &[(&str, &str)],
+        dispatch: Option<D>,
+    ) -> Result<Arc<Conn>, Error> {
+        let trimmed = addr.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("zap://") {
+            return Err(Error::InvalidAddress(format!(
+                "fail-closed: plain zap:// is forbidden ({trimmed}); use zap+pq:// or wss://"
+            )));
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("ws+unix://") {
             let s = UnixStream::connect(rest).await?;
             let (rh, mut wh) = s.into_split();
             let mut reader = BufReader::with_capacity(READ_BUF_CAP, TransportRead::Unix(rh));
-            tokio_ws::connect_handshake(
+            tokio_ws::connect_handshake_with_headers(
                 &mut reader,
                 &mut wh,
                 "localhost",
                 "/v1/ws",
+                headers,
                 *b"hanzo-zap-unix!!",
             )
             .await?;
@@ -279,20 +322,31 @@ impl Conn {
             ));
             return Ok(conn);
         }
-        if let Some(rest) = addr.strip_prefix("ws://") {
-            let (host_port, path) = match rest.find('/') {
-                Some(idx) => (&rest[..idx], &rest[idx..]),
-                None => (rest, "/v1/ws"),
+
+        if lower.starts_with("zap+pq://") || lower.starts_with("wss://") {
+            let strict_pq = lower.starts_with("zap+pq://");
+            let rest = if strict_pq {
+                &trimmed["zap+pq://".len()..]
+            } else {
+                &trimmed["wss://".len()..]
             };
-            let s = TcpStream::connect(host_port).await?;
+            return connect_wss(rest, headers, strict_pq, dispatch).await;
+        }
+
+        if lower.starts_with("ws://") {
+            let rest = &trimmed["ws://".len()..];
+            let (authority, path) = split_ws_authority_and_path(rest)?;
+            let (host, port, host_hdr) = parse_ws_host_port(authority, 80)?;
+            let s = TcpStream::connect((host, port)).await?;
             let _ = s.set_nodelay(true);
             let (rh, mut wh) = s.into_split();
             let mut reader = BufReader::with_capacity(READ_BUF_CAP, TransportRead::Tcp(rh));
-            tokio_ws::connect_handshake(
+            tokio_ws::connect_handshake_with_headers(
                 &mut reader,
                 &mut wh,
-                host_port,
+                &host_hdr,
                 path,
+                headers,
                 *b"hanzo-zap-tcp!!!",
             )
             .await?;
@@ -307,10 +361,10 @@ impl Conn {
             return Ok(conn);
         }
 
-        let stream = if is_path(addr) {
-            TransportStream::Unix(UnixStream::connect(addr).await?)
+        let stream = if is_path(trimmed) {
+            TransportStream::Unix(UnixStream::connect(trimmed).await?)
         } else {
-            TransportStream::Tcp(TcpStream::connect(addr).await?)
+            TransportStream::Tcp(TcpStream::connect(trimmed).await?)
         };
         let (conn, rd, rx) = Conn::split(stream, Framing::Raw, Session::new());
         tokio::spawn(read_loop(conn.clone(), rd, dispatch.map(Arc::new), rx));
@@ -1010,9 +1064,345 @@ where
     });
 }
 
+fn split_ws_authority_and_path(rest: &str) -> Result<(&str, &str), Error> {
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/v1/ws"),
+    };
+    if authority.is_empty() {
+        return Err(Error::InvalidAddress("empty WebSocket host".into()));
+    }
+    Ok((authority, path))
+}
+
+fn parse_ws_host_port(authority: &str, default_port: u16) -> Result<(&str, u16, String), Error> {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((v6, after)) = bracketed.split_once(']') else {
+            return Err(Error::InvalidAddress("unclosed IPv6 host".into()));
+        };
+        let port = if let Some(pstr) = after.strip_prefix(':') {
+            pstr.parse::<u16>()
+                .map_err(|_| Error::InvalidAddress("invalid WebSocket port".into()))?
+        } else {
+            default_port
+        };
+        let host_hdr = if port == default_port {
+            format!("[{v6}]")
+        } else {
+            format!("[{v6}]:{port}")
+        };
+        return Ok((v6, port, host_hdr));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (
+            h,
+            p.parse::<u16>()
+                .map_err(|_| Error::InvalidAddress("invalid WebSocket port".into()))?,
+        ),
+        None => (authority, default_port),
+    };
+    if host.is_empty() {
+        return Err(Error::InvalidAddress("empty WebSocket host".into()));
+    }
+    let host_hdr = if port == default_port {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok((host, port, host_hdr))
+}
+
+#[cfg(feature = "tls")]
+mod pq_kx {
+    use ml_kem::kem::{Decapsulate, Encapsulate};
+    use ml_kem::{Ciphertext, Encoded, EncodedSizeUser, KemCore, MlKem1024, MlKem1024Params};
+    use rustls::crypto::{
+        ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
+    };
+    use rustls::ffdhe_groups::FfdheGroup;
+    use rustls::{NamedGroup, PeerMisbehaved, ProtocolVersion};
+
+    type Ek1024 = <MlKem1024 as KemCore>::EncapsulationKey;
+    type Dk1024 = <MlKem1024 as KemCore>::DecapsulationKey;
+
+    /// Pure-Rust FIPS 203 ML-KEM-1024 (`NamedGroup::MLKEM1024`, `0x0202`) TLS 1.3 key exchange.
+    #[derive(Debug)]
+    pub struct MlKem1024Kx;
+
+    pub static MLKEM1024: &dyn SupportedKxGroup = &MlKem1024Kx;
+
+    struct MlKem1024Active {
+        dk: Dk1024,
+        pub_key: Vec<u8>,
+    }
+
+    impl SupportedKxGroup for MlKem1024Kx {
+        fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+            let (dk, ek) = MlKem1024::generate(&mut rand_core::OsRng);
+            let pub_key = ek.as_bytes().as_slice().to_vec();
+            Ok(Box::new(MlKem1024Active { dk, pub_key }))
+        }
+
+        fn start_and_complete(
+            &self,
+            peer_pub_key: &[u8],
+        ) -> Result<CompletedKeyExchange, rustls::Error> {
+            let enc = Encoded::<Ek1024>::try_from(peer_pub_key)
+                .map_err(|_| rustls::Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))?;
+            let ek = <MlKem1024 as KemCore>::EncapsulationKey::from_bytes(&enc);
+            // FIPS 203 Section 7.2 canonical modulus check: every 12-bit coefficient < q = 3329.
+            if ek.as_bytes().as_slice() != peer_pub_key {
+                return Err(rustls::Error::PeerMisbehaved(
+                    PeerMisbehaved::InvalidKeyShare,
+                ));
+            }
+            let (ct, ss) = ek
+                .encapsulate(&mut rand_core::OsRng)
+                .map_err(|_| rustls::Error::General("ML-KEM-1024 encapsulate failed".into()))?;
+            let _ = core::marker::PhantomData::<MlKem1024Params>;
+            Ok(CompletedKeyExchange {
+                group: NamedGroup::MLKEM1024,
+                pub_key: ct.as_slice().to_vec(),
+                secret: SharedSecret::from(ss.as_slice()),
+            })
+        }
+
+        fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+            None
+        }
+
+        fn name(&self) -> NamedGroup {
+            NamedGroup::MLKEM1024
+        }
+
+        fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+            version == ProtocolVersion::TLSv1_3
+        }
+    }
+
+    impl ActiveKeyExchange for MlKem1024Active {
+        fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, rustls::Error> {
+            let ct = Ciphertext::<MlKem1024>::try_from(peer_pub_key)
+                .map_err(|_| rustls::Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))?;
+            let ss = self
+                .dk
+                .decapsulate(&ct)
+                .map_err(|_| rustls::Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare))?;
+            Ok(SharedSecret::from(ss.as_slice()))
+        }
+
+        fn pub_key(&self) -> &[u8] {
+            &self.pub_key
+        }
+
+        fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+            None
+        }
+
+        fn group(&self) -> NamedGroup {
+            NamedGroup::MLKEM1024
+        }
+    }
+
+    pub fn provider(strict_pq: bool) -> CryptoProvider {
+        #[allow(deprecated)]
+        let mut base = rustls::crypto::ring::default_provider();
+        if strict_pq {
+            base.kx_groups = vec![MLKEM1024];
+        } else {
+            let mut groups = Vec::with_capacity(1 + base.kx_groups.len());
+            groups.push(MLKEM1024);
+            groups.extend(base.kx_groups);
+            base.kx_groups = groups;
+        }
+        base
+    }
+}
+
+#[cfg(feature = "tls")]
+fn build_tls_client_config(
+    roots: rustls::RootCertStore,
+    strict_pq: bool,
+) -> Result<Arc<rustls::ClientConfig>, Error> {
+    Ok(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(pq_kx::provider(strict_pq)))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| Error::Io(io::Error::other(e)))?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+#[cfg(feature = "tls")]
+fn tls_client_config(strict_pq: bool) -> Result<Arc<rustls::ClientConfig>, Error> {
+    use std::sync::OnceLock;
+    static TLS_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static PQ_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let custom_bundle = std::env::var("HANZO_CA_BUNDLE").ok();
+    if custom_bundle.is_none() {
+        let cell = if strict_pq { &PQ_CFG } else { &TLS_CFG };
+        if let Some(c) = cell.get() {
+            return Ok(Arc::clone(c));
+        }
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let local_ca = std::path::PathBuf::from(home)
+            .join(".hanzo")
+            .join("up")
+            .join("pki")
+            .join("ca.crt");
+        add_pem_certs(&mut roots, &local_ca);
+    }
+    if let Some(ref bundle) = custom_bundle {
+        add_pem_certs(&mut roots, std::path::Path::new(bundle));
+    }
+    let cfg = build_tls_client_config(roots, strict_pq)?;
+    if custom_bundle.is_none() {
+        let cell = if strict_pq { &PQ_CFG } else { &TLS_CFG };
+        let _ = cell.set(Arc::clone(&cfg));
+    }
+    Ok(cfg)
+}
+
+#[cfg(feature = "tls")]
+fn add_pem_certs(roots: &mut rustls::RootCertStore, path: &std::path::Path) {
+    let Ok(pem) = std::fs::read(path) else {
+        return;
+    };
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+    let mut slice: &[u8] = &pem;
+    while let Some(b) = slice.windows(BEGIN.len()).position(|w| w == BEGIN) {
+        let after = &slice[b + BEGIN.len()..];
+        let Some(e) = after.windows(END.len()).position(|w| w == END) else {
+            break;
+        };
+        let b64: Vec<u8> = after[..e]
+            .iter()
+            .copied()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        slice = &after[e + END.len()..];
+        if let Some(der) = decode_b64(&b64) {
+            let _ = roots.add(rustls_pki_types::CertificateDer::from(der));
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+fn decode_b64(src: &[u8]) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    if src.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((src.len() / 4) * 3);
+    for c in src.chunks_exact(4) {
+        let a = val(c[0])?;
+        let b = val(c[1])?;
+        out.push((a << 2) | (b >> 4));
+        if c[2] != b'=' {
+            let d = val(c[2])?;
+            out.push((b << 4) | (d >> 2));
+            if c[3] != b'=' {
+                let e = val(c[3])?;
+                out.push((d << 6) | e);
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(feature = "tls")]
+async fn connect_wss<D: Dispatch>(
+    rest: &str,
+    headers: &[(&str, &str)],
+    strict_pq: bool,
+    dispatch: Option<D>,
+) -> Result<Arc<Conn>, Error> {
+    let cfg = tls_client_config(strict_pq)?;
+    connect_wss_with_config(rest, headers, strict_pq, cfg, dispatch).await
+}
+
+#[cfg(feature = "tls")]
+async fn connect_wss_with_config<D: Dispatch>(
+    rest: &str,
+    headers: &[(&str, &str)],
+    strict_pq: bool,
+    cfg: Arc<rustls::ClientConfig>,
+    dispatch: Option<D>,
+) -> Result<Arc<Conn>, Error> {
+    let (authority, path) = split_ws_authority_and_path(rest)?;
+    let (host, port, host_hdr) = parse_ws_host_port(authority, 443)?;
+    let tcp = TcpStream::connect((host, port)).await?;
+    let _ = tcp.set_nodelay(true);
+    let domain = rustls_pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| Error::InvalidAddress(format!("invalid TLS server name: {host}")))?;
+    let connector = tokio_rustls::TlsConnector::from(cfg);
+    let tls_stream = connector.connect(domain, tcp).await?;
+    if strict_pq {
+        let negotiated = tls_stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
+        if negotiated != Some(rustls::NamedGroup::MLKEM1024) {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "zap+pq:// requires Pure-PQ MLKEM1024 TLS 1.3; peer negotiated {negotiated:?}"
+                ),
+            )));
+        }
+    }
+    let (rh, wh) = tokio::io::split(tls_stream);
+    let mut wh = TransportWrite::Tls(wh);
+    let mut reader = BufReader::with_capacity(READ_BUF_CAP, TransportRead::Tls(rh));
+    tokio_ws::connect_handshake_with_headers(
+        &mut reader,
+        &mut wh,
+        &host_hdr,
+        path,
+        headers,
+        *b"hanzo-zap-wss!!!",
+    )
+    .await?;
+    let framing = Framing::WebSocket { client_side: true };
+    let (conn, rx) = Conn::from_parts(wh, framing, Session::new());
+    tokio::spawn(read_loop_ws(
+        conn.clone(),
+        reader,
+        dispatch.map(Arc::new),
+        rx,
+    ));
+    Ok(conn)
+}
+
+#[cfg(not(feature = "tls"))]
+async fn connect_wss<D: Dispatch>(
+    _rest: &str,
+    _headers: &[(&str, &str)],
+    _strict_pq: bool,
+    _dispatch: Option<D>,
+) -> Result<Arc<Conn>, Error> {
+    Err(Error::InvalidAddress(
+        "wss:// and zap+pq:// require feature `tls` on crate `zap`".into(),
+    ))
+}
+
 /// A filesystem path is a Unix socket; anything else is `host:port`.
-/// The same rule the Go plane and `zip` use, so an address means the
-/// same thing everywhere.
 fn is_path(addr: &str) -> bool {
     addr.starts_with('/') || addr.starts_with("./") || addr.starts_with("../")
 }
@@ -1238,5 +1628,157 @@ mod tests {
         assert_eq!(ur.body, b"WS-UNIX");
         usrv.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refuses_plaintext_zap_scheme_fail_closed() {
+        assert!(matches!(
+            Conn::connect("zap://api.hanzo.ai").await,
+            Err(Error::InvalidAddress(_))
+        ));
+        assert!(matches!(
+            Conn::connect("ZAP://127.0.0.1:9999").await,
+            Err(Error::InvalidAddress(_))
+        ));
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn pure_pq_mlkem1024_tls13_roundtrip_and_classical_downgrade_refusal() {
+        const TEST_KEY_DER: &[u8] = &[
+            48, 46, 2, 1, 0, 48, 5, 6, 3, 43, 101, 112, 4, 34, 4, 32, 244, 184, 8, 212, 33, 58,
+            121, 109, 174, 202, 146, 64, 213, 254, 82, 3, 62, 175, 92, 69, 183, 131, 125, 141, 123,
+            204, 84, 144, 71, 73, 162, 17,
+        ];
+        const TEST_CERT_DER: &[u8] = &[
+            48, 130, 1, 125, 48, 130, 1, 47, 160, 3, 2, 1, 2, 2, 20, 120, 133, 67, 86, 244, 106,
+            98, 187, 64, 179, 241, 174, 177, 237, 113, 88, 147, 65, 171, 201, 48, 5, 6, 3, 43, 101,
+            112, 48, 20, 49, 18, 48, 16, 6, 3, 85, 4, 3, 12, 9, 108, 111, 99, 97, 108, 104, 111,
+            115, 116, 48, 30, 23, 13, 50, 54, 49, 50, 51, 48, 48, 51, 49, 49, 49, 52, 90, 23, 13,
+            51, 54, 49, 50, 50, 55, 48, 51, 49, 49, 49, 52, 90, 48, 20, 49, 18, 48, 16, 6, 3, 85,
+            4, 3, 12, 9, 108, 111, 99, 97, 108, 104, 111, 115, 116, 48, 42, 48, 5, 6, 3, 43, 101,
+            112, 3, 33, 0, 79, 135, 19, 75, 112, 5, 181, 94, 233, 36, 32, 181, 65, 0, 230, 227, 98,
+            137, 118, 82, 19, 79, 196, 106, 164, 93, 149, 116, 98, 11, 220, 181, 163, 129, 146, 48,
+            129, 143, 48, 29, 6, 3, 85, 29, 14, 4, 22, 4, 20, 239, 18, 165, 86, 99, 150, 234, 140,
+            197, 215, 194, 163, 160, 139, 232, 204, 245, 212, 246, 130, 48, 31, 6, 3, 85, 29, 35,
+            4, 24, 48, 22, 128, 20, 239, 18, 165, 86, 99, 150, 234, 140, 197, 215, 194, 163, 160,
+            139, 232, 204, 245, 212, 246, 130, 48, 12, 6, 3, 85, 29, 19, 1, 1, 255, 4, 2, 48, 0,
+            48, 14, 6, 3, 85, 29, 15, 1, 1, 255, 4, 4, 3, 2, 7, 128, 48, 19, 6, 3, 85, 29, 37, 4,
+            12, 48, 10, 6, 8, 43, 6, 1, 5, 5, 7, 3, 1, 48, 26, 6, 3, 85, 29, 17, 4, 19, 48, 17,
+            130, 9, 108, 111, 99, 97, 108, 104, 111, 115, 116, 135, 4, 127, 0, 0, 1, 48, 5, 6, 3,
+            43, 101, 112, 3, 65, 0, 187, 244, 237, 74, 66, 7, 173, 130, 33, 108, 31, 199, 228, 11,
+            227, 226, 65, 209, 5, 217, 199, 141, 16, 130, 252, 206, 122, 78, 173, 65, 47, 98, 5,
+            76, 231, 34, 18, 218, 33, 32, 223, 77, 253, 237, 32, 111, 75, 20, 135, 83, 124, 226,
+            248, 5, 211, 15, 49, 175, 28, 93, 227, 89, 10, 9,
+        ];
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls_pki_types::CertificateDer::from(TEST_CERT_DER))
+            .unwrap();
+        let strict_client_cfg = build_tls_client_config(roots, true).unwrap();
+        let groups: Vec<rustls::NamedGroup> = strict_client_cfg
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(groups, vec![rustls::NamedGroup::MLKEM1024]);
+
+        // 1. Pure-PQ MLKEM1024 server accepts strict `zap+pq://` client and exchanges binary ZAP RPC.
+        let pq_srv_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(pq_kx::provider(true)))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls_pki_types::CertificateDer::from(TEST_CERT_DER)],
+                    rustls_pki_types::PrivatePkcs8KeyDer::from(TEST_KEY_DER).into(),
+                )
+                .unwrap(),
+        );
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(pq_srv_cfg);
+        let srv_task = tokio::spawn(async move {
+            let (tcp, _) = ln.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            assert_eq!(
+                tls.get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(|g| g.name()),
+                Some(rustls::NamedGroup::MLKEM1024)
+            );
+            let (rh, wh) = tokio::io::split(tls);
+            let mut reader = BufReader::new(rh);
+            let mut wh = wh;
+            tokio_ws::accept(&mut reader, &mut wh).await.unwrap();
+            let mut frame = Vec::new();
+            assert_eq!(
+                tokio_ws::read_event_into(&mut reader, 1 << 20, &mut frame)
+                    .await
+                    .unwrap(),
+                ws::WsEvent::Binary
+            );
+            let call = parse_request(&frame).unwrap();
+            let reply = build_response(
+                STATUS_OK,
+                call.promise_id,
+                &call.payload.to_ascii_uppercase(),
+            );
+            tokio_ws::write_server_bin(&mut wh, &reply).await.unwrap();
+        });
+
+        let rest = format!("localhost:{}/zap", addr.port());
+        let conn = connect_wss_with_config::<fn(&[u8]) -> Result<Vec<u8>, Error>>(
+            &rest,
+            &[("Authorization", "Bearer hk-pq")],
+            true,
+            Arc::clone(&strict_client_cfg),
+            None,
+        )
+        .await
+        .unwrap();
+        let rep = conn.invoke(7, &[], b"pure-pq-zap").await.unwrap();
+        assert_eq!(rep.body, b"PURE-PQ-ZAP");
+        srv_task.await.unwrap();
+
+        // 2. Classical-only TLS 1.3 server MUST be rejected fail-closed by strict PQ config.
+        #[allow(deprecated)]
+        let classical_provider = Arc::new(rustls::crypto::ring::default_provider());
+        let classical_srv_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(classical_provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls_pki_types::CertificateDer::from(TEST_CERT_DER)],
+                    rustls_pki_types::PrivatePkcs8KeyDer::from(TEST_KEY_DER).into(),
+                )
+                .unwrap(),
+        );
+        let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = ln2.local_addr().unwrap();
+        let acceptor2 = tokio_rustls::TlsAcceptor::from(classical_srv_cfg);
+        let srv2 = tokio::spawn(async move {
+            if let Ok((tcp, _)) = ln2.accept().await {
+                let _ = acceptor2.accept(tcp).await;
+            }
+        });
+        let rest2 = format!("localhost:{}/zap", addr2.port());
+        let res = connect_wss_with_config::<fn(&[u8]) -> Result<Vec<u8>, Error>>(
+            &rest2,
+            &[],
+            true,
+            strict_client_cfg,
+            None,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "strict zap+pq:// must refuse classical TLS 1.3"
+        );
+        let _ = srv2.await;
     }
 }

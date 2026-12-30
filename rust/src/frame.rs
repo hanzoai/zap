@@ -59,6 +59,8 @@ impl Flags {
 pub enum Error {
     InvalidMagic,
     InvalidVersion(u16),
+    InvalidAddress(String),
+    Rejected { status: u16, message: String },
     SizeExceeded { got: usize, max: usize },
     ShortHeader { want: usize, got: usize },
     ShortBody { want: usize, got: usize },
@@ -71,6 +73,10 @@ impl fmt::Display for Error {
         match self {
             Error::InvalidMagic => f.write_str("zap: invalid magic bytes"),
             Error::InvalidVersion(v) => write!(f, "zap: unsupported version {v}"),
+            Error::InvalidAddress(msg) => write!(f, "zap: invalid address: {msg}"),
+            Error::Rejected { status, message } => {
+                write!(f, "zap: peer rejected handshake ({status}): {message}")
+            }
             Error::SizeExceeded { got, max } => {
                 write!(f, "zap: message size {got} exceeds limit {max}")
             }
@@ -293,7 +299,7 @@ mod tests {
 
     #[test]
     fn frame_io_roundtrip() {
-        let body = b"opaque-capnp-segment-bytes";
+        let body = b"opaque-zap-segment-bytes";
         let mut buf = Vec::new();
         write_frame(&mut buf, Flags::NONE, 0, body).unwrap();
         let mut cur = std::io::Cursor::new(&buf);

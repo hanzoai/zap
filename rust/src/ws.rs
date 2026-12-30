@@ -184,8 +184,30 @@ pub fn format_accept_response(headers: &[(String, String)]) -> io::Result<String
 }
 
 pub fn format_client_request(host: &str, path: &str, nonce: [u8; 16]) -> (String, String) {
+    format_client_request_with_headers(host, path, &[], nonce)
+}
+
+pub fn format_client_request_with_headers(
+    host: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    nonce: [u8; 16],
+) -> (String, String) {
     let key = base64_encode(&nonce);
     let expected = accept_key(&key);
+    let mut extra = String::new();
+    for &(k, v) in extra_headers {
+        if !k.is_empty()
+            && !v.is_empty()
+            && !k.contains(['\r', '\n', ':'])
+            && !v.contains(['\r', '\n'])
+        {
+            extra.push_str(k);
+            extra.push_str(": ");
+            extra.push_str(v);
+            extra.push_str("\r\n");
+        }
+    }
     let req = format!(
         "GET {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
@@ -193,6 +215,7 @@ pub fn format_client_request(host: &str, path: &str, nonce: [u8; 16]) -> (String
          Connection: Upgrade\r\n\
          Sec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Protocol: zap\r\n\
+         {extra}\
          Sec-WebSocket-Key: {key}\r\n\r\n"
     );
     (req, expected)
@@ -379,6 +402,7 @@ pub fn write_client_frame(
     w.flush()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsEvent {
     Binary,
     Ping,
@@ -589,7 +613,27 @@ pub mod tokio_ws {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let (req, expected) = format_client_request(host, path, nonce);
+        connect_handshake_with_headers(reader, writer, host, path, &[], nonce)
+            .await
+            .map_err(|e| match e {
+                crate::frame::Error::Io(ioe) => ioe,
+                other => io::Error::other(other.to_string()),
+            })
+    }
+
+    pub async fn connect_handshake_with_headers<R, W>(
+        reader: &mut R,
+        writer: &mut W,
+        host: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        nonce: [u8; 16],
+    ) -> Result<(), crate::frame::Error>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let (req, expected) = format_client_request_with_headers(host, path, extra_headers, nonce);
         writer.write_all(req.as_bytes()).await?;
         writer.flush().await?;
 
@@ -601,24 +645,31 @@ pub mod tokio_ws {
             line.clear();
             let n = reader.read_until(b'\n', &mut line).await?;
             if n == 0 {
-                return Err(io::Error::new(
+                return Err(crate::frame::Error::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "zap_ws: closed before 101 upgrade",
-                ));
+                )));
             }
             total += n;
             if total > MAX_UPGRADE_HEAD {
-                return Err(invalid("zap_ws: server upgrade header too large"));
+                return Err(crate::frame::Error::Io(invalid(
+                    "zap_ws: server upgrade header too large",
+                )));
             }
             let s = std::str::from_utf8(&line)
-                .map_err(|_| invalid("zap_ws: non-ASCII server upgrade"))?
+                .map_err(|_| crate::frame::Error::Io(invalid("zap_ws: non-ASCII server upgrade")))?
                 .trim_end_matches(['\r', '\n']);
             if s.is_empty() {
                 break;
             }
             if first {
-                if s.split_whitespace().nth(1) != Some("101") {
-                    return Err(invalid("zap_ws: server refused Binary WebSocket upgrade"));
+                let code_str = s.split_whitespace().nth(1).unwrap_or("");
+                if code_str != "101" {
+                    let status = code_str.parse::<u16>().unwrap_or(502);
+                    return Err(crate::frame::Error::Rejected {
+                        status,
+                        message: s.to_string(),
+                    });
                 }
                 first = false;
                 continue;
@@ -630,7 +681,9 @@ pub mod tokio_ws {
             }
         }
         if !accepted {
-            return Err(invalid("zap_ws: invalid Sec-WebSocket-Accept"));
+            return Err(crate::frame::Error::Io(invalid(
+                "zap_ws: invalid Sec-WebSocket-Accept",
+            )));
         }
         Ok(())
     }
