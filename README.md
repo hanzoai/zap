@@ -53,7 +53,7 @@ Size        4   u32 LE   total message size, header included
 - **Strict Pure-PQ TLS 1.3 (`zap+pq://host[:port][/path]`)**: Enforces pure-Rust FIPS 203 `MLKEM1024` (`NamedGroup::MLKEM1024`, `0x0202`) key exchange and FIPS 204 `ML-DSA-65` mTLS anchored to the native Hanzo Root CA (`/etc/hanzo/pki/ca.crt`). Classical TLS 1.3 handshakes and plaintext `zap://` remote dials are rejected fail-closed.
 - **Binary WebSocket (`wss://host:port/v1/zap`, `ws+unix:///run/hanzo/app.sock`)**: One RFC 6455 `OP_BIN = 0x2` frame carries one `ZAP\0` v2 envelope (`wss://` negotiates `MLKEM1024`; `OP_TEXT` frames are rejected fail-closed).
 - **Local & MicroVM Streams (`zap+unix://`, `zap+vsock://`)**: Direct host-private Unix domain sockets (`zap+unix:///run/hanzo/app.sock`) and microVM guest `zap+vsock://` channels use `[u32 LE len][1B dir][envelope]` framing byte-identical with `github.com/zap-proto/go/transport`.
-- **`.zt` Internal Service Identity (`*.zt`)**: Canonical zero-copy RPC transport for dark `.zt` services across the Hanzo ZT overlay (`api.hanzo.zt`, `kv.zt:9653`, `s3.zt:18901`, `pubsub.zt:9182`, `base.zt:9999`, `vm.zt`).
+- **`.zt` Internal Service Identity (`*.zt`)**: Canonical zero-copy Pure-PQ ZAP (`:9999`, zero port numbers in config; local UDS on same host) across the Hanzo ZT overlay (`zap://api.hanzo.zt`, `zap://kv.zt`, `zap://s3.zt`, `zap://pubsub.zt`, `zap://base.zt`, `zap://vm.zt`). Legacy per-service ports (`:9182`, `:2380`, `:9631`, `:19653`) are retired per HIP-1528.
 
 ## Verification
 
